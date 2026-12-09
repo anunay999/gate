@@ -16,13 +16,13 @@
     }
   ],
   "checks": {
-    "gate:test": {
+    "cargo:test": {
       "project": "gate",
       "command": "cargo test --release --locked",
       "from": "push",
       "estimateSeconds": 300
     },
-    "example:workflow": {
+    "example:generate": {
       "project": "gate",
       "command": "cargo build --release --locked && bin=\"$PWD/target/release/gate\" && dir=\"$(mktemp -d)/example\" && cp -r examples/monorepo \"$dir\" && cd \"$dir\" && git init -q -b main && git add -A && git -c user.name=ci -c user.email=ci@example.com commit -q -m baseline && \"$bin\" generate && \"$bin\" generate --check",
       "from": "push",
@@ -30,5 +30,6 @@
     }
   },
   "runners": { "small": { "label": "ubuntu-latest", "vcpu": 2, "usdPerMinute": 0.006 } },
-  "requiredChecks": [{ "name": "gate / required" }]
+  "requiredChecks": [{ "name": "gate / required" }],
+  "install": "cargo build --release --locked && echo \"$PWD/target/release\" >> \"$GITHUB_PATH\""
 }
