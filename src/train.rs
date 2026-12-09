@@ -78,6 +78,16 @@ const PATH_M: f64 = 20.0;
 const DECAY: f64 = 0.99;
 
 impl Tracker {
+    /// The per-check and per-path tables, without the history labels need.
+    fn snapshot(&self) -> Tracker {
+        Tracker {
+            checks: self.checks.iter().map(|(k, s)| (k.clone(), CheckState { runs: s.runs, fails: s.fails, flaky: s.flaky, dec_n: s.dec_n, dec_k: s.dec_k, last_fail: s.last_fail, keys: s.keys.clone() })).collect(),
+            all_runs: self.all_runs,
+            all_fails: self.all_fails,
+            ..Default::default()
+        }
+    }
+
     pub fn prior(&self) -> f64 {
         (self.all_fails + 1.0) / (self.all_runs + 50.0)
     }
@@ -176,7 +186,7 @@ pub fn build(mut rows: Vec<Row>, dynamic: bool) -> Dataset {
         let unit = unit_time.len();
         unit_time.push(rows[i].t);
         ready_units.push(rows[i].tier == "ready");
-        let diff = DiffSummary { files: rows[i].files, test_files: rows[i].test_files, keys: rows[i].keys.clone() };
+        let diff = DiffSummary { files: rows[i].files, test_files: rows[i].test_files, doc_files: rows[i].doc_files, config_files: rows[i].config_files, keys: rows[i].keys.clone() };
         for r in &rows[i..j] {
             let Some(outcome) = r.outcome.as_deref() else { continue };
             let any_fail = outcome != "pass";
@@ -538,10 +548,6 @@ pub fn run(rows: Vec<Row>, opts: &Options) -> Result<(Model, Eval)> {
     Ok((model, eval))
 }
 
-fn round6(v: f64) -> f64 {
-    (v * 1e6).round() / 1e6
-}
-
 fn importance_of(b: &Booster) -> Vec<(String, f64)> {
     let total: f64 = b.gain.iter().sum::<f64>().max(1e-12);
     let mut v: Vec<(String, f64)> = FEATURES.iter().zip(&b.gain).filter(|(_, g)| **g > 0.0).map(|(f, g)| (f.to_string(), round6(g / total))).collect();
@@ -603,4 +609,642 @@ pub fn markdown(e: &Eval) -> String {
 pub fn read_rows(path: &std::path::Path) -> Result<Vec<Row>> {
     let text = std::fs::read_to_string(path)?;
     text.lines().filter(|l| !l.trim().is_empty()).map(|l| Ok(serde_json::from_str(l)?)).collect()
+}
+
+// ---------------------------------------------------------------------------
+// The evidence ranker (model schema 2): evidence features, a short rolling
+// training window, calibrated probabilities and the expected-cost rule.
+
+const DAY: i64 = 86_400;
+
+pub struct Options2 {
+    pub split: f64,
+    pub params: Params,
+    /// Train on transitions (the commit newly breaks the check) instead of
+    /// failures. Off by default: the failure label ranked transitions better too.
+    pub transitions: bool,
+    /// Train only on the last N days before the held-out period.
+    pub window_days: Option<i64>,
+    /// Keep this share of negative rows (weighted back up).
+    pub neg_rate: f64,
+    /// Features left out (by name).
+    pub drop: Vec<String>,
+    /// Run the ablations too.
+    pub ablations: bool,
+    /// Counts from every CI result rather than only those a gate decision ran
+    /// (evaluation only: a served model cannot know them).
+    pub all_results: bool,
+    /// Train on the deferred candidates only, not on every affected check.
+    pub deferred_only: bool,
+}
+
+impl Default for Options2 {
+    fn default() -> Self {
+        Options2 { split: 0.6, params: Params::default(), transitions: false, window_days: Some(21), neg_rate: 1.0, drop: Vec::new(), ablations: false, all_results: false, deferred_only: true }
+    }
+}
+
+/// One labelled (commit, check) row with both feature vectors.
+pub struct Example2 {
+    pub unit: usize,
+    pub check: String,
+    pub x: Vec<f64>,
+    pub x1: [f64; 13],
+    /// `x1` with the tables frozen where the dataset was frozen, as a served schema-1 model reads them.
+    pub x1f: [f64; 13],
+    pub fail: bool,
+    pub trans: bool,
+    pub deferred: bool,
+    pub push: bool,
+    pub ready: bool,
+    pub affected: bool,
+    pub minutes: f64,
+    pub hist_fail: u32,
+    pub proximity: u32,
+}
+
+pub struct Dataset2 {
+    pub examples: Vec<Example2>,
+    pub unit_time: Vec<i64>,
+    pub ready_units: Vec<bool>,
+    /// Billed minutes of the full (ready) decision and of the push decision, per ready unit.
+    pub unit_minutes: Vec<(f64, f64)>,
+    pub failures: Vec<(usize, String, Touch, bool)>,
+    pub state: crate::risk::RiskState,
+    /// Every CI result to the end: the tables a shipped model freezes.
+    pub tracker: Tracker,
+    /// The tables as they stood at the freeze point.
+    pub frozen: Option<Tracker>,
+}
+
+fn minutes_of(r: &Row) -> f64 {
+    (if r.billed > 0 { r.billed } else { r.est_seconds }) as f64 / 60.0
+}
+
+/// Walk commits in time order. Features read only results gate had seen before
+/// the commit (see `risk`); labels may look forward.
+/// `freeze`: from this unit on, the frozen history features come from the
+/// tracker as it stood there (a model trained before it cannot know later results).
+pub fn build2(mut rows: Vec<Row>, all_results: bool, freeze: Option<usize>) -> Dataset2 {
+    rows.sort_by(|a, b| a.t.cmp(&b.t).then(a.sha.cmp(&b.sha)).then(a.tier.cmp(&b.tier)).then(a.check.cmp(&b.check)));
+    let mut frozen: Option<Tracker> = None;
+    let passed: HashSet<(String, String)> = rows.iter().filter(|r| matches!(r.outcome.as_deref(), Some("pass") | Some("flaky"))).map(|r| (r.check.clone(), r.hash.clone())).collect();
+    // The last unit of each pull request runs the ready tier; earlier ones the push tier.
+    let mut last_of_pull: HashMap<String, (i64, String)> = HashMap::new();
+    for r in rows.iter().filter(|r| r.tier == "ready") {
+        if let Some(p) = &r.pull {
+            last_of_pull.insert(p.clone(), (r.t, r.sha.clone()));
+        }
+    }
+    let mut old = Tracker::default();
+    let mut state = crate::risk::RiskState::default();
+    state.all_results = all_results;
+    // Ground truth for the transition label: main's latest result per check, and inputs that already failed.
+    let mut main_broken: HashMap<String, bool> = HashMap::new();
+    let mut failed_inputs: HashSet<(String, String)> = HashSet::new();
+    let mut d = Dataset2 { examples: Vec::new(), unit_time: Vec::new(), ready_units: Vec::new(), unit_minutes: Vec::new(), failures: Vec::new(), state: Default::default(), tracker: Tracker::default(), frozen: None };
+    let mut i = 0;
+    while i < rows.len() {
+        let mut j = i;
+        while j < rows.len() && rows[j].t == rows[i].t && rows[j].sha == rows[i].sha && rows[j].tier == rows[i].tier {
+            j += 1;
+        }
+        let unit = d.unit_time.len();
+        if freeze == Some(unit) {
+            frozen = Some(old.snapshot());
+        }
+        let r0 = &rows[i];
+        d.unit_time.push(r0.t);
+        d.ready_units.push(r0.tier == "ready");
+        let last_push = r0.tier != "ready" || r0.pull.as_ref().is_none_or(|p| last_of_pull.get(p) == Some(&(r0.t, r0.sha.clone())));
+        let full: f64 = rows[i..j].iter().filter(|r| r.reason.is_some()).map(minutes_of).sum();
+        let push: f64 = rows[i..j].iter().filter(|r| r.push).map(minutes_of).sum();
+        d.unit_minutes.push((full, push));
+        let diff = DiffSummary { files: r0.files, test_files: r0.test_files, doc_files: r0.doc_files, config_files: r0.config_files, keys: r0.keys.clone() };
+        state.advance(r0.t);
+        let meta = crate::predict::Meta { author: r0.author, tokens: r0.tokens.clone(), lines: r0.lines };
+        let cands: Vec<(String, String)> = rows[i..j].iter().filter(|r| r.reason.is_some()).map(|r| (r.check.clone(), r.hash.clone())).collect();
+        let ev = state.evidence(r0.t, r0.pull.as_deref().filter(|_| r0.tier == "ready"), &meta, &r0.keys, &cands);
+        for r in &rows[i..j] {
+            let Some(outcome) = r.outcome.as_deref() else { continue };
+            let any_fail = outcome != "pass";
+            let flaky = outcome == "flaky" || (outcome == "fail" && passed.contains(&(r.check.clone(), r.hash.clone())));
+            let fail = any_fail && !flaky;
+            let touch = Touch::of(r.reason.as_deref().and_then(parse_code));
+            if any_fail {
+                d.failures.push((unit, r.check.clone(), touch, flaky));
+            }
+            let inherited = failed_inputs.contains(&(r.check.clone(), r.hash.clone()));
+            let trans = fail && !inherited && !main_broken.get(&r.check).copied().unwrap_or(false);
+            let reason = r.reason.as_deref().and_then(parse_code);
+            let x1 = old.features(r, &diff, false);
+            let h = frozen.as_ref().map(|f| f.features(r, &diff, false)).unwrap_or(x1);
+            let x = features2(Some(&ev), &r.check, &Signals2 { reason, proximity: r.proximity, recent_fail_permille: Some(r.hist_fail), diff: &diff, billed_seconds: if r.billed > 0 { r.billed } else { r.est_seconds }, hist: [h[0], h[1], h[4], h[5]] });
+            d.examples.push(Example2 {
+                unit,
+                check: r.check.clone(),
+                x,
+                x1,
+                x1f: frozen.as_ref().map(|f| { let mut v = f.features(r, &diff, false); v[3] = x1[3]; v }).unwrap_or(x1),
+                fail,
+                trans,
+                deferred: r.deferred,
+                push: r.push,
+                ready: r.tier == "ready",
+                affected: r.reason.is_some(),
+                minutes: minutes_of(r),
+                hist_fail: r.hist_fail,
+                proximity: r.proximity,
+            });
+        }
+        for r in &rows[i..j] {
+            old.update(r);
+            let Some(outcome) = r.outcome.as_deref() else { continue };
+            let flaky = outcome == "flaky" || (outcome == "fail" && passed.contains(&(r.check.clone(), r.hash.clone())));
+            if outcome == "fail" && !flaky {
+                failed_inputs.insert((r.check.clone(), r.hash.clone()));
+            }
+            if r.tier == "main" && !flaky {
+                main_broken.insert(r.check.clone(), outcome == "fail");
+            }
+        }
+        let refs: Vec<&Row> = rows[i..j].iter().collect();
+        state.observe(&refs, |r| crate::risk::ran(r, last_push));
+        i = j;
+    }
+    d.state = state;
+    d.tracker = old;
+    d.frozen = frozen;
+    d
+}
+
+fn mask2(x: &[f64], drop: &[String]) -> Vec<f64> {
+    FEATURES2.iter().zip(x).map(|(f, v)| if drop.iter().any(|d| d == f) { f64::NAN } else { *v }).collect()
+}
+
+/// A fitted, calibrated booster and what it was fitted on.
+pub struct Fitted {
+    pub booster: Booster,
+    pub calibration: Vec<[f64; 2]>,
+    pub rows: usize,
+    pub positives: usize,
+}
+
+impl Fitted {
+    pub fn raw(&self, e: &Example2, drop: &[String]) -> f64 {
+        self.booster.prob(&mask2(&e.x, drop))
+    }
+    pub fn prob(&self, e: &Example2, drop: &[String]) -> f64 {
+        apply_isotonic(&self.calibration, self.raw(e, drop))
+    }
+}
+
+/// Fit on units in [from, valid) and calibrate on [valid, to).
+fn fit2(d: &Dataset2, o: &Options2, from: usize, valid: usize, to: usize) -> Fitted {
+    let label = |e: &Example2| if o.transitions { e.trans } else { e.fail };
+    let pool: Vec<&Example2> = d.examples.iter().filter(|e| e.ready && e.affected && (e.deferred || !o.deferred_only)).collect();
+    let keep = |e: &Example2| label(e) || o.neg_rate >= 1.0 || (crate::predict::fnv32(&format!("{}:{}", e.unit, e.check)) as f64 / u32::MAX as f64) < o.neg_rate;
+    let fit: Vec<&Example2> = pool.iter().copied().filter(|e| e.unit >= from && e.unit < valid && keep(e)).collect();
+    let val: Vec<&Example2> = pool.iter().copied().filter(|e| e.unit >= valid && e.unit < to).collect();
+    let w_neg = 1.0 / o.neg_rate.clamp(1e-3, 1.0);
+    let x: Vec<Vec<f64>> = fit.iter().map(|e| mask2(&e.x, &o.drop)).collect();
+    let y: Vec<bool> = fit.iter().map(|e| label(e)).collect();
+    let w: Vec<f64> = y.iter().map(|l| if *l { 1.0 } else { w_neg }).collect();
+    let vx: Vec<Vec<f64>> = val.iter().map(|e| mask2(&e.x, &o.drop)).collect();
+    let vy: Vec<bool> = val.iter().map(|e| label(e)).collect();
+    let vw = vec![1.0; val.len()];
+    let booster = if val.is_empty() { train(&x, &y, &w, &o.params, None) } else { train(&x, &y, &w, &o.params, Some((&vx, &vy, &vw))) };
+    let points: Vec<(f64, bool, f64)> = vx.iter().zip(&vy).map(|(x, y)| (booster.prob(x), *y, 1.0)).collect();
+    let calibration = fit_isotonic(&points);
+    Fitted { booster, calibration, rows: fit.len(), positives: y.iter().filter(|l| **l).count() }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Point {
+    /// Extra billed minutes per push decision.
+    pub minutes: f64,
+    pub caught: usize,
+    /// Share of all pull request failures caught at push (required plus pulled).
+    pub catch: f64,
+    /// Share of transitions caught at push.
+    pub catch_trans: f64,
+    /// Extra minutes plus the late cost of every failing push whose failures all came late, per push.
+    pub total: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Scorer2 {
+    pub name: String,
+    pub auc: f64,
+    pub ap: f64,
+    pub auc_trans: f64,
+    pub budget: Vec<Point>,
+    /// Expected-cost rule points (P x L > minutes) for each L in `LATE`, calibrated models only.
+    pub rule: Vec<(f64, Point)>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Ablation {
+    pub name: String,
+    pub auc: f64,
+    pub ap: f64,
+    pub at1: f64,
+    pub at2: f64,
+    pub at5: f64,
+    pub rule_minutes: f64,
+    pub rule_catch: f64,
+    pub rule_total: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Eval2 {
+    pub train_from_day: f64,
+    /// Unix time of the first held-out commit (for `gate replay --holdout-from`).
+    pub holdout_from: i64,
+    pub test_pushes: usize,
+    pub candidates: usize,
+    pub failures: usize,
+    pub transitions: usize,
+    pub caught_by_required: usize,
+    pub failing_pushes: usize,
+    pub late_cost_minutes: f64,
+    pub ready_minutes: f64,
+    pub push_minutes: f64,
+    pub fit_rows: usize,
+    pub fit_positives: usize,
+    pub trees: usize,
+    pub scorers: Vec<Scorer2>,
+    /// (mean raw, mean calibrated, observed label rate, rows) per decile of calibrated P.
+    pub calibration: Vec<(f64, f64, f64, usize)>,
+    pub logloss_raw: f64,
+    pub logloss_cal: f64,
+    pub brier_cal: f64,
+    pub importance: Vec<(String, f64)>,
+    pub ablations: Vec<Ablation>,
+}
+
+pub const BUDGETS2: [f64; 9] = [0.25, 0.5, 1.0, 2.0, 3.0, 5.0, 8.0, 10.0, 20.0];
+pub const LATE: [f64; 8] = [5.0, 10.0, 20.0, 30.0, 45.0, 60.0, 90.0, 120.0];
+
+struct TestSet<'a> {
+    cands: Vec<&'a Example2>,
+    pushes: usize,
+    failures: usize,
+    transitions: usize,
+    required: usize,
+    required_trans: usize,
+    /// unit -> already caught by a required push check.
+    unit_caught: HashMap<usize, bool>,
+}
+
+fn test_set(d: &Dataset2, cut: usize) -> TestSet<'_> {
+    let test: Vec<&Example2> = d.examples.iter().filter(|e| e.unit >= cut && e.ready).collect();
+    let mut unit_caught: HashMap<usize, bool> = HashMap::new();
+    for e in test.iter().filter(|e| e.fail) {
+        *unit_caught.entry(e.unit).or_default() |= e.push && !e.deferred;
+    }
+    TestSet {
+        cands: test.iter().copied().filter(|e| e.deferred).collect(),
+        pushes: (cut..d.unit_time.len()).filter(|u| d.ready_units[*u]).count(),
+        failures: test.iter().filter(|e| e.fail).count(),
+        transitions: test.iter().filter(|e| e.trans).count(),
+        required: test.iter().filter(|e| e.fail && e.push && !e.deferred).count(),
+        required_trans: test.iter().filter(|e| e.trans && e.push && !e.deferred).count(),
+        unit_caught,
+    }
+}
+
+/// What pulling `chosen` candidates forward buys on the test set.
+fn point(t: &TestSet, chosen: &[bool], late: f64) -> Point {
+    let (mut minutes, mut caught, mut caught_trans) = (0.0, 0, 0);
+    let mut units = t.unit_caught.clone();
+    for (e, c) in t.cands.iter().zip(chosen) {
+        if *c {
+            minutes += e.minutes;
+            caught += e.fail as usize;
+            caught_trans += e.trans as usize;
+            if e.fail {
+                units.insert(e.unit, true);
+            }
+        }
+    }
+    let late_pushes = units.values().filter(|c| !**c).count();
+    let n = t.pushes.max(1) as f64;
+    Point {
+        minutes: minutes / n,
+        caught,
+        catch: (t.required + caught) as f64 / t.failures.max(1) as f64,
+        catch_trans: (t.required_trans + caught_trans) as f64 / t.transitions.max(1) as f64,
+        total: (minutes + late * late_pushes as f64) / n,
+    }
+}
+
+/// Highest score per minute first, until the budget of minutes per push is spent.
+fn by_budget(t: &TestSet, score: &[f64], budget: f64, late: f64) -> Point {
+    let mut idx: Vec<usize> = (0..t.cands.len()).collect();
+    let per = |i: usize| score[i] / t.cands[i].minutes.max(1.0 / 60.0);
+    idx.sort_by(|a, b| per(*b).partial_cmp(&per(*a)).unwrap().then(a.cmp(b)));
+    let limit = budget * t.pushes as f64;
+    let mut chosen = vec![false; t.cands.len()];
+    let mut spent = 0.0;
+    for i in idx {
+        if spent + t.cands[i].minutes > limit {
+            continue;
+        }
+        spent += t.cands[i].minutes;
+        chosen[i] = true;
+    }
+    point(t, &chosen, late)
+}
+
+fn by_rule(t: &TestSet, p: &[f64], late: f64, charge: f64) -> Point {
+    let chosen: Vec<bool> = t.cands.iter().zip(p).map(|(e, p)| p * late > e.minutes).collect();
+    point(t, &chosen, charge)
+}
+
+fn scorer(t: &TestSet, name: &str, s: &[f64], calibrated: bool, late: f64) -> Scorer2 {
+    let (auc, ap) = auc_ap(&s.iter().zip(&t.cands).map(|(v, e)| (*v, e.fail)).collect::<Vec<_>>());
+    let (auc_trans, _) = auc_ap(&s.iter().zip(&t.cands).map(|(v, e)| (*v, e.trans)).collect::<Vec<_>>());
+    Scorer2 {
+        name: name.into(),
+        auc,
+        ap,
+        auc_trans,
+        budget: BUDGETS2.iter().map(|b| by_budget(t, s, *b, late)).collect(),
+        rule: if calibrated { LATE.iter().chain(std::iter::once(&late)).map(|l| (*l, by_rule(t, s, *l, late))).collect() } else { Vec::new() },
+    }
+}
+
+/// The billed minutes a late discovery costs: the mean full (ready) decision
+/// plus the mean push decision, over pull request commits before `cut`.
+fn late_cost(d: &Dataset2, cut: usize) -> (f64, f64, f64) {
+    let ready: Vec<&(f64, f64)> = (0..cut).filter(|u| d.ready_units[*u]).map(|u| &d.unit_minutes[u]).collect();
+    let n = ready.len().max(1) as f64;
+    let full = ready.iter().map(|m| m.0).sum::<f64>() / n;
+    let push = ready.iter().map(|m| m.1).sum::<f64>() / n;
+    ((full + push).round(), full, push)
+}
+
+fn window_start(d: &Dataset2, cut: usize, days: Option<i64>) -> usize {
+    match (days, d.unit_time.get(cut)) {
+        (Some(w), Some(t)) => d.unit_time.partition_point(|u| *u < t - w * DAY),
+        _ => 0,
+    }
+}
+
+fn ablate(d: &Dataset2, t: &TestSet, o: &Options2, cut: usize, late: f64, name: &str) -> Ablation {
+    let valid = cut - (cut - window_start(d, cut, o.window_days)) / 5;
+    let f = fit2(d, o, window_start(d, cut, o.window_days), valid, cut);
+    let p: Vec<f64> = t.cands.iter().map(|e| f.prob(e, &o.drop)).collect();
+    let s = scorer(t, name, &p, true, late);
+    let rule = &s.rule.last().unwrap().1;
+    Ablation { name: name.into(), auc: s.auc, ap: s.ap, at1: s.budget[2].catch, at2: s.budget[3].catch, at5: s.budget[5].catch, rule_minutes: rule.minutes, rule_catch: rule.catch, rule_total: rule.total }
+}
+
+/// Train on the window before the held-out period, calibrate on its last fifth,
+/// report on the held-out period against the formula, the schema-1 model and
+/// the oracle; then fit the model to ship the same way on the latest window.
+/// Returns the model to ship, the model the evaluation measured, the evaluation and the state after every row.
+pub fn run2(rows: Vec<Row>, o: &Options2) -> Result<(Model, Model, Eval2, crate::risk::RiskState)> {
+    let units = {
+        let mut k: Vec<(i64, &str, &str)> = rows.iter().map(|r| (r.t, r.sha.as_str(), r.tier.as_str())).collect();
+        k.sort();
+        k.dedup();
+        k.len()
+    };
+    let cut = ((units as f64) * o.split).round() as usize;
+    let d = build2(rows.clone(), o.all_results, Some(cut));
+    let n = d.unit_time.len();
+    if n < 20 {
+        bail!("{n} commits in the rows; train needs at least 20");
+    }
+    let from = window_start(&d, cut, o.window_days);
+    let valid = cut - (cut - from) / 5;
+    let f = fit2(&d, o, from, valid, cut);
+    if f.positives == 0 {
+        bail!("no positives in the training window; nothing to learn");
+    }
+    let (late, ready_minutes, push_minutes) = late_cost(&d, cut);
+    let t = test_set(&d, cut);
+
+    // The schema-1 model, as `run` fits it: failure label, static features, every commit before the split.
+    let used1: Vec<String> = FEATURES.iter().filter(|f| !DYNAMIC.contains(f)).map(|s| s.to_string()).collect();
+    let pool1: Vec<&Example2> = d.examples.iter().filter(|e| e.ready && e.affected).collect();
+    let fit1: Vec<&Example2> = pool1.iter().copied().filter(|e| e.unit < cut * 4 / 5).collect();
+    let val1: Vec<&Example2> = pool1.iter().copied().filter(|e| e.unit >= cut * 4 / 5 && e.unit < cut).collect();
+    let xs = |v: &[&Example2]| v.iter().map(|e| mask(&e.x1, &used1)).collect::<Vec<_>>();
+    let ys = |v: &[&Example2]| v.iter().map(|e| e.fail).collect::<Vec<_>>();
+    let b1 = train(&xs(&fit1), &ys(&fit1), &vec![1.0; fit1.len()], &o.params, Some((&xs(&val1), &ys(&val1), &vec![1.0; val1.len()])));
+
+    let p_new: Vec<f64> = t.cands.iter().map(|e| f.prob(e, &o.drop)).collect();
+    let raw_new: Vec<f64> = t.cands.iter().map(|e| f.raw(e, &o.drop)).collect();
+    let p_old: Vec<f64> = t.cands.iter().map(|e| b1.prob(&mask(&e.x1f, &used1))).collect();
+    let p_old_live: Vec<f64> = t.cands.iter().map(|e| b1.prob(&mask(&e.x1, &used1))).collect();
+    let formula: Vec<f64> = t.cands.iter().map(|e| formula_score(e.hist_fail, e.proximity) as f64).collect();
+    let oracle: Vec<f64> = t.cands.iter().map(|e| e.fail as u8 as f64).collect();
+    let scorers = vec![
+        scorer(&t, "formula", &formula, false, late),
+        scorer(&t, "failure model (schema 1, tables frozen as served)", &p_old, false, late),
+        scorer(&t, "failure model (schema 1, tables updated from every CI result: not servable)", &p_old_live, false, late),
+        scorer(&t, "evidence model (schema 2)", &p_new, true, late),
+        scorer(&t, "oracle", &oracle, false, late),
+    ];
+
+    let label = |e: &Example2| if o.transitions { e.trans } else { e.fail };
+    let nn = t.cands.len().max(1) as f64;
+    let logloss_raw = t.cands.iter().zip(&raw_new).map(|(e, p)| crate::predict::logloss(*p, label(e))).sum::<f64>() / nn;
+    let logloss_cal = t.cands.iter().zip(&p_new).map(|(e, p)| crate::predict::logloss(*p, label(e))).sum::<f64>() / nn;
+    let brier_cal = t.cands.iter().zip(&p_new).map(|(e, p)| (p - label(e) as u8 as f64).powi(2)).sum::<f64>() / nn;
+    let mut order: Vec<usize> = (0..t.cands.len()).collect();
+    order.sort_by(|a, b| p_new[*a].partial_cmp(&p_new[*b]).unwrap().then(a.cmp(b)));
+    let calibration = order
+        .chunks(order.len().div_ceil(10).max(1))
+        .map(|c| {
+            let k = c.len() as f64;
+            (c.iter().map(|i| raw_new[*i]).sum::<f64>() / k, c.iter().map(|i| p_new[*i]).sum::<f64>() / k, c.iter().filter(|i| label(t.cands[**i])).count() as f64 / k, c.len())
+        })
+        .collect();
+
+    let mut ablations = Vec::new();
+    if o.ablations {
+        let base = |f: &dyn Fn(&mut Options2)| {
+            let mut x = Options2 { split: o.split, params: o.params.clone(), transitions: o.transitions, window_days: o.window_days, neg_rate: o.neg_rate, drop: o.drop.clone(), ablations: false, all_results: false, deferred_only: o.deferred_only };
+            f(&mut x);
+            x
+        };
+        ablations.push(ablate(&d, &t, &base(&|_| {}), cut, late, "shipped settings"));
+        ablations.push(ablate(&d, &t, &base(&|x| x.deferred_only = !x.deferred_only), cut, late, if o.deferred_only { "trained on every affected check" } else { "trained on deferred checks only" }));
+        ablations.push(ablate(&d, &t, &base(&|x| x.transitions = !x.transitions), cut, late, if o.transitions { "failure label instead" } else { "transition label instead" }));
+        for w in [Some(7), Some(14), Some(21), None] {
+            if w != o.window_days {
+                ablations.push(ablate(&d, &t, &base(&|x| x.window_days = w), cut, late, &format!("training window {}", w.map(|w| format!("{w} days")).unwrap_or("all".into()))));
+            }
+        }
+        for r in [0.3, 0.1] {
+            ablations.push(ablate(&d, &t, &base(&|x| x.neg_rate = r), cut, late, &format!("negatives kept {:.0}%", r * 100.0)));
+        }
+        {
+            let d_all = build2(rows.clone(), true, Some(cut));
+            let t_all = test_set(&d_all, cut);
+            ablations.push(ablate(&d_all, &t_all, &base(&|_| {}), cut, late, "counts from every CI result (not servable)"));
+        }
+        for (g, names) in GROUPS2 {
+            ablations.push(ablate(&d, &t, &base(&|x| x.drop.extend(names.iter().map(|s| s.to_string()))), cut, late, &format!("without {g}")));
+        }
+        for (g, names) in GROUPS2 {
+            let only: Vec<String> = FEATURES2.iter().filter(|f| !names.contains(f)).map(|s| s.to_string()).collect();
+            ablations.push(ablate(&d, &t, &base(&|x| x.drop = only.clone()), cut, late, &format!("only {g}")));
+        }
+    }
+    let eval = Eval2 {
+        holdout_from: d.unit_time[cut],
+        train_from_day: (d.unit_time[from] - d.unit_time[0]) as f64 / DAY as f64,
+        test_pushes: t.pushes,
+        candidates: t.cands.len(),
+        failures: t.failures,
+        transitions: t.transitions,
+        caught_by_required: t.required,
+        failing_pushes: t.unit_caught.len(),
+        late_cost_minutes: late,
+        ready_minutes,
+        push_minutes,
+        fit_rows: f.rows,
+        fit_positives: f.positives,
+        trees: f.booster.trees.len(),
+        scorers,
+        calibration,
+        logloss_raw,
+        logloss_cal,
+        brier_cal,
+        importance: importance2(&f.booster),
+        ablations,
+    };
+
+    // The model to ship: the same recipe on the latest window, calibrated on its last fifth.
+    let from_all = window_start(&d, n - 1, o.window_days);
+    let valid_all = n - (n - from_all) / 5;
+    let ship_opts = Options2 { split: o.split, params: Params { trees: f.booster.trees.len().max(1), ..o.params.clone() }, transitions: o.transitions, window_days: o.window_days, neg_rate: o.neg_rate, drop: o.drop.clone(), ablations: false, all_results: false, deferred_only: o.deferred_only };
+    let ship = fit2(&d, &ship_opts, from_all, valid_all, n);
+    let model = assemble(&d, o, ship, &d.tracker, late_cost(&d, n).0, (from_all, n - 1))?;
+    // The model the evaluation measured, for a replay whose held-out period it never saw.
+    let measured = assemble(&d, o, f, d.frozen.as_ref().unwrap_or(&d.tracker), late, (from, cut - 1))?;
+    Ok((model, measured, eval, d.state))
+}
+
+fn assemble(d: &Dataset2, o: &Options2, f: Fitted, tables: &Tracker, late: f64, span: (usize, usize)) -> Result<Model> {
+    let used: Vec<String> = FEATURES2.iter().filter(|f| !o.drop.iter().any(|d| d == *f)).map(|s| s.to_string()).collect();
+    let flaky = FlakyModel::fit(&d.failures.iter().filter(|x| x.0 <= span.1).map(|x| (x.1.clone(), x.2, x.3)).collect::<Vec<_>>());
+    let mut booster = f.booster;
+    booster.gain = booster.gain.iter().map(|g| round6(*g)).collect();
+    let (prior, checks, paths) = frozen_tables(tables, &FlakyModel::default());
+    Model::parse(
+        serde_json::to_string(&serde_json::json!({
+            "schema": 2,
+            "prior": prior,
+            "checks": checks,
+            "paths": paths,
+            "featureNames": FEATURES2.to_vec(),
+            "features": used,
+            "flaky": flaky,
+            "importance": importance2(&booster).into_iter().collect::<BTreeMap<_, _>>(),
+            "trained": TrainInfo {
+                rows: f.rows,
+                positives: f.positives,
+                from: d.unit_time[span.0],
+                to: d.unit_time[span.1],
+                params: Some(Params { trees: booster.trees.len(), ..o.params.clone() }),
+            },
+            "booster": booster,
+            "calibration": f.calibration,
+            "lateCostMinutes": late,
+            "label": if o.transitions { "transition" } else { "failure" },
+        }))?
+        .as_bytes(),
+    )
+}
+
+/// The schema-1 tables (check rates, path key rates) as the tracker holds them.
+fn frozen_tables(tr: &Tracker, flaky: &FlakyModel) -> (f64, BTreeMap<String, CheckStats>, BTreeMap<String, BTreeMap<String, f64>>) {
+    let mut checks = BTreeMap::new();
+    let mut paths = BTreeMap::new();
+    for c in tr.checks.keys() {
+        let mut s = tr.stats(c).unwrap_or_default();
+        s.flaky_given_fail = round6(flaky.p(c, None));
+        s.rate = round6(s.rate);
+        s.decayed = round6(s.decayed);
+        s.flaky_rate = round6(s.flaky_rate);
+        checks.insert(c.clone(), s);
+        let keyed: BTreeMap<String, f64> = tr.paths(c).into_iter().filter(|(k, _)| tr.checks[c].keys.get(k).is_some_and(|(n, _)| *n >= 5.0)).map(|(k, v)| (k, round6(v))).collect();
+        if !keyed.is_empty() {
+            paths.insert(c.clone(), keyed);
+        }
+    }
+    (round6(tr.prior()), checks, paths)
+}
+
+fn importance2(b: &Booster) -> Vec<(String, f64)> {
+    let total: f64 = b.gain.iter().sum::<f64>().max(1e-12);
+    let mut v: Vec<(String, f64)> = FEATURES2.iter().zip(&b.gain).filter(|(_, g)| **g > 0.0).map(|(f, g)| (f.to_string(), round6(g / total))).collect();
+    v.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap().then(a.0.cmp(&b.0)));
+    v
+}
+
+pub fn markdown2(e: &Eval2) -> String {
+    let mut o = String::new();
+    let pct = |v: f64| if v.is_nan() { "n/a".into() } else { format!("{:.1}%", v * 100.0) };
+    let _ = writeln!(o, "# Evidence ranker (schema 2): held-out evaluation\n");
+    let _ = writeln!(o, "Trained from day {:.1} on {} rows ({} positive), {} trees; calibrated on the last fifth of the training period.\n", e.train_from_day, e.fit_rows, e.fit_positives, e.trees);
+    let _ = writeln!(o, "| Held-out period | Count |\n| --- | ---: |");
+    let _ = writeln!(o, "| First held-out commit (unix time, for `gate replay --holdout-from`) | {} |", e.holdout_from);
+    let _ = writeln!(o, "| Push decisions (pull request commits) | {} |", e.test_pushes);
+    let _ = writeln!(o, "| Non-flaky pull request failures | {} ({} transitions) |", e.failures, e.transitions);
+    let _ = writeln!(o, "| Caught by checks required at push | {} ({}) |", e.caught_by_required, pct(e.caught_by_required as f64 / e.failures.max(1) as f64));
+    let _ = writeln!(o, "| Pushes with a failure | {} |", e.failing_pushes);
+    let _ = writeln!(o, "| Deferred candidates | {} |", e.candidates);
+    let _ = writeln!(o, "| Late cost from history (ready run {:.1} + push run {:.1}) | {:.0} min |", e.ready_minutes, e.push_minutes, e.late_cost_minutes);
+    let _ = writeln!(o, "\n## Share of pull request failures caught at push, by extra billed minutes per push\n");
+    let _ = writeln!(o, "Ordered by score per minute; each cell is catch share / total cost per push (extra minutes plus {:.0} min for each failing push caught only at ready).\n", e.late_cost_minutes);
+    let mut head = "| Scorer | AUC | PR-AUC | AUC (transitions) |".to_string();
+    let mut sep = "| --- | ---: | ---: | ---: |".to_string();
+    for b in BUDGETS2 {
+        head.push_str(&format!(" {b} min |"));
+        sep.push_str(" ---: |");
+    }
+    let _ = writeln!(o, "{head}\n{sep}");
+    for s in &e.scorers {
+        let mut line = format!("| {} | {:.3} | {:.3} | {:.3} |", s.name, s.auc, s.ap, s.auc_trans);
+        for p in &s.budget {
+            line.push_str(&format!(" {} / {:.2} |", pct(p.catch), p.total));
+        }
+        let _ = writeln!(o, "{line}");
+    }
+    let _ = writeln!(o, "\n## Expected-cost rule: pull forward when P x late cost > minutes\n");
+    let _ = writeln!(o, "| Scorer | Late cost (min) | Extra minutes per push | Catch | Transitions caught | Total cost per push |\n| --- | ---: | ---: | ---: | ---: | ---: |");
+    for s in e.scorers.iter().filter(|s| !s.rule.is_empty()) {
+        for (l, p) in &s.rule {
+            let _ = writeln!(o, "| {} | {:.0} | {:.2} | {} | {} | {:.2} |", s.name, l, p.minutes, pct(p.catch), pct(p.catch_trans), p.total);
+        }
+    }
+    let _ = writeln!(o, "\n## Calibration on the held-out candidates\n");
+    let _ = writeln!(o, "Log loss {:.4} raw, {:.4} calibrated; Brier {:.4}.\n", e.logloss_raw, e.logloss_cal, e.brier_cal);
+    let _ = writeln!(o, "| Decile | Mean raw | Mean calibrated | Observed | Rows |\n| ---: | ---: | ---: | ---: | ---: |");
+    for (i, (r, c, y, n)) in e.calibration.iter().enumerate() {
+        let _ = writeln!(o, "| {} | {} | {} | {} | {} |", i + 1, pct(*r), pct(*c), pct(*y), n);
+    }
+    let _ = writeln!(o, "\n## Feature importance (share of split gain)\n\n| Feature | Share |\n| --- | ---: |");
+    for (f, g) in &e.importance {
+        let _ = writeln!(o, "| {f} | {} |", pct(*g));
+    }
+    if !e.ablations.is_empty() {
+        let _ = writeln!(o, "\n## Ablations (same split; rule at the late cost from history)\n");
+        let _ = writeln!(o, "| Variant | AUC | PR-AUC | Catch at 1 min | at 2 min | at 5 min | Rule minutes | Rule catch | Rule total cost |\n| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
+        for a in &e.ablations {
+            let _ = writeln!(o, "| {} | {:.3} | {:.3} | {} | {} | {} | {:.2} | {} | {:.2} |", a.name, a.auc, a.ap, pct(a.at1), pct(a.at2), pct(a.at5), a.rule_minutes, pct(a.rule_catch), a.rule_total);
+        }
+    }
+    o
 }

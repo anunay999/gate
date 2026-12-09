@@ -17,6 +17,9 @@ struct Cli {
     /// Config file. Defaults to ci.config.json, then ci.config.ts, in the repo.
     #[arg(long, global = true)]
     config: Option<PathBuf>,
+    /// Model file. Defaults to .gate/model.json; the results state (risk.json) is read beside it.
+    #[arg(long, global = true)]
+    model: Option<PathBuf>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -82,6 +85,40 @@ enum Cmd {
         /// Evaluate only; do not write the model.
         #[arg(long)]
         eval_only: bool,
+        /// 2 (default): the evidence ranker with evidence features and the
+        /// expected-cost rule. 1: the failure ranker with static features.
+        #[arg(long, default_value_t = 2)]
+        schema: u32,
+        /// Schema 2: train on transitions instead of failures.
+        #[arg(long)]
+        transition_label: bool,
+        /// Schema 2: days of history before the held-out period to train on (0: all).
+        #[arg(long, default_value_t = 21)]
+        window_days: i64,
+        /// Schema 2: share of negative rows kept (weighted back up).
+        #[arg(long, default_value_t = 1.0)]
+        neg_rate: f64,
+        /// Schema 2: features to leave out, comma-separated.
+        #[arg(long, value_delimiter = ',')]
+        drop: Vec<String>,
+        /// Schema 2: also report ablations (label, window, sampling, feature groups).
+        #[arg(long)]
+        ablations: bool,
+        /// Schema 2: write the model the evaluation measured (trained before the
+        /// held-out period) instead of the one fitted on the latest window, to
+        /// replay it on a period it never saw (`gate replay --holdout-from`).
+        #[arg(long)]
+        measured_model: bool,
+        /// Schema 2, evaluation only: count every CI result, not only those a gate decision ran.
+        #[arg(long)]
+        all_results: bool,
+        /// Schema 2: train on every affected check, not only the deferred candidates.
+        #[arg(long)]
+        all_checks: bool,
+        #[arg(long, default_value_t = 0.1)]
+        learning_rate: f64,
+        #[arg(long, default_value_t = 2.0)]
+        min_child_weight: f64,
     },
     /// Write a starter ci.config.json from the repo's workspaces and scripts.
     Init {
@@ -193,6 +230,19 @@ enum Cmd {
         /// Without --workflow: workflows (by name) whose jobs to fetch too.
         #[arg(long = "jobs-for")]
         jobs_for: Vec<String>,
+        /// Also download the logs of jobs with this name (a glob; repeatable) and
+        /// write per-test-file timings and outcomes to tests.jsonl.
+        #[arg(long = "logs-for")]
+        logs_for: Vec<String>,
+        /// With --logs-for: every failed job, and all jobs of one run in N of the rest.
+        #[arg(long, default_value_t = 1)]
+        logs_sample: u64,
+        /// With --logs-for: downloads at once.
+        #[arg(long, default_value_t = 3)]
+        logs_parallel: usize,
+        /// With --logs-for: skip fetching runs and jobs, read the logs only.
+        #[arg(long)]
+        logs_only: bool,
         #[arg(long)]
         out: PathBuf,
     },
@@ -237,6 +287,9 @@ enum Cmd {
         /// Also write one training row per (commit, check) to this JSONL file, for `gate train`.
         #[arg(long)]
         export_rows: Option<PathBuf>,
+        /// Also report the push tier and cost from this unix time on (e.g. a model's held-out period).
+        #[arg(long)]
+        holdout_from: Option<i64>,
     },
     /// Replay every record in a directory and require byte-identical output.
     Records {
@@ -283,6 +336,20 @@ enum ShardCmd {
         /// Test files; read from stdin when omitted.
         files: Vec<String>,
     },
+    /// Propose a shard count for a check from its observed runs: per-file rows
+    /// from `gate fetch --logs-for` when there are any, else its job steps.
+    Advise {
+        /// The history directory `gate fetch` wrote.
+        #[arg(long)]
+        history: PathBuf,
+        #[arg(long)]
+        check: Vec<String>,
+        /// Seconds a run should take at p90.
+        #[arg(long, default_value_t = 180)]
+        target: u64,
+        #[arg(long, default_value_t = 6)]
+        max: usize,
+    },
     /// Write a pytest-split durations file from the timings.
     Pytest {
         #[arg(long)]
@@ -309,7 +376,11 @@ fn main() {
 /// The config, with `.gate/model.json` attached when it is there.
 fn load_config(cli: &Cli) -> Result<Config> {
     let mut cfg = load_config_text(cli)?;
-    cfg.model = gate::predict::load_optional(&gate_dir(cli)).map(std::sync::Arc::new);
+    let path = cli.model.clone().unwrap_or_else(|| gate_dir(cli).join(gate::predict::MODEL_FILE));
+    cfg.model = gate::predict::load_optional_file(&path).map(std::sync::Arc::new);
+    if cfg.model.as_ref().is_some_and(|m| m.schema == 2) {
+        cfg.risk = gate::risk::load_optional(&path.with_file_name(gate::risk::RISK_FILE)).map(std::sync::Arc::new);
+    }
     Ok(cfg)
 }
 
@@ -415,7 +486,10 @@ fn real_main() -> Result<()> {
                 None => None,
             };
             let missing = Repo::open(&cli.repo).and_then(|r| gate::init::missing(&r, &cfg)).unwrap_or_default();
-            let findings = gate::diagnose::diagnose(&gate::diagnose::Inputs { cfg: &cfg, results: &found, timings: &timings, history: &history, report: report.as_ref(), missing: &missing });
+            let undeclared = Repo::open(&cli.repo).and_then(|r| gate::diagnose::undeclared_reads(&r, &cfg, "HEAD")).unwrap_or_default();
+            let mut findings = gate::diagnose::diagnose(&gate::diagnose::Inputs { cfg: &cfg, results: &found, timings: &timings, history: &history, report: report.as_ref(), missing: &missing });
+            findings.extend(gate::diagnose::undeclared_findings(&undeclared));
+            findings.sort_by_key(|f| f.kind);
             if *json {
                 println!("{}", serde_json::to_string_pretty(&findings)?);
             } else {
@@ -467,7 +541,45 @@ fn real_main() -> Result<()> {
             );
             Ok(())
         }
-        Cmd::Train { rows, out, report, split, dynamic, deferred_only, trees, depth, eval_only } => {
+        Cmd::Train { rows, out, report, split, dynamic, deferred_only, trees, depth, eval_only, schema, transition_label, window_days, neg_rate, drop, ablations, all_checks, all_results, learning_rate, min_child_weight, measured_model } if *schema == 2 => {
+            let rows = gate::train::read_rows(rows)?;
+            let opts = gate::train::Options2 {
+                split: *split,
+                params: gate::predict::Params { trees: *trees, depth: *depth, learning_rate: *learning_rate, min_child_weight: *min_child_weight, ..Default::default() },
+                transitions: *transition_label,
+                window_days: (*window_days > 0).then_some(*window_days),
+                neg_rate: *neg_rate,
+                drop: drop.clone(),
+                ablations: *ablations,
+                all_results: *all_results,
+                deferred_only: !*all_checks,
+            };
+            let _ = (dynamic, deferred_only);
+            let (shipped, measured, eval, state) = gate::train::run2(rows, &opts)?;
+            let model = if *measured_model { measured } else { shipped };
+            let md = gate::train::markdown2(&eval);
+            match report {
+                Some(p) => {
+                    std::fs::write(p, &md)?;
+                    std::fs::write(p.with_extension("json"), serde_json::to_string_pretty(&eval)? + "\n")?;
+                }
+                None => print!("{md}"),
+            }
+            if !*eval_only && !*all_results {
+                let path = out.clone().or_else(|| cli.model.clone()).unwrap_or_else(|| gate_dir(&cli).join(gate::predict::MODEL_FILE));
+                if let Some(dir) = path.parent() {
+                    std::fs::create_dir_all(dir)?;
+                }
+                let text = model.to_json();
+                std::fs::write(&path, &text)?;
+                let risk = path.with_file_name(gate::risk::RISK_FILE);
+                std::fs::write(&risk, serde_json::to_string(&state)? + "\n")?;
+                let hash = gate::predict::Model::parse(text.as_bytes())?.hash;
+                eprintln!("gate: wrote {} ({hash}) and {}; commit the model: decisions name it and its hash is part of the policy", path.display(), risk.display());
+            }
+            Ok(())
+        }
+        Cmd::Train { rows, out, report, split, dynamic, deferred_only, trees, depth, eval_only, .. } => {
             let rows = gate::train::read_rows(rows)?;
             let opts = gate::train::Options {
                 split: *split,
@@ -760,6 +872,17 @@ fn real_main() -> Result<()> {
                         None => println!("{}", serde_json::to_string_pretty(&plan)?),
                     }
                 }
+                ShardCmd::Advise { history, check, target, max } => {
+                    let cfg = load_config(&cli)?;
+                    let jobs: Vec<gate::actions::Job> = gate::actions::read_jsonl(&history.join("jobs.jsonl"))?;
+                    let tests = gate::testlog::load(&history.join("tests.jsonl"))?;
+                    for id in check {
+                        if !cfg.checks.contains_key(id) {
+                            bail!("no check {id} in the config");
+                        }
+                        println!("{}", shard::advise(&cfg, id, &jobs, &tests, *target as f64, *max));
+                    }
+                }
                 ShardCmd::Pytest { suite, out } => {
                     std::fs::write(out, serde_json::to_string_pretty(&timings.pytest_durations(suite))? + "\n")?;
                     println!("gate: wrote {}", out.display());
@@ -780,14 +903,20 @@ fn real_main() -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Fetch { github_repo, workflow, since, until, window_hours, jobs_for, out } => {
+        Cmd::Fetch { github_repo, workflow, since, until, window_hours, jobs_for, logs_for, logs_sample, logs_parallel, logs_only, out } => {
             let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
             let token = env("GH_TOKEN").or_else(|| env("GITHUB_TOKEN"));
             if token.is_none() {
                 eprintln!("gate: no GH_TOKEN or GITHUB_TOKEN; fetching anonymously (60 requests an hour, resumable)");
             }
             let api = actions::Api { base: env("GITHUB_API_URL").unwrap_or_else(|| "https://api.github.com".into()), token };
-            actions::fetch(&api, github_repo, workflow.as_deref(), since, until.as_deref(), *window_hours, jobs_for, out)
+            if !*logs_only {
+                actions::fetch(&api, github_repo, workflow.as_deref(), since, until.as_deref(), *window_hours, jobs_for, out)?;
+            }
+            if !logs_for.is_empty() {
+                actions::fetch_logs(&api, github_repo, out, logs_for, *logs_sample, *logs_parallel)?;
+            }
+            Ok(())
         }
         Cmd::Score { report, compare, targets, json } => {
             let read = |p: &PathBuf| -> Result<replay::Report> { serde_json::from_str(&std::fs::read_to_string(p)?).with_context(|| format!("reading {}", p.display())) };
@@ -829,7 +958,7 @@ fn real_main() -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Replay { history, workflow, records, out, limit, threads, sample, export_rows } => {
+        Cmd::Replay { history, workflow, records, out, limit, threads, sample, export_rows, holdout_from } => {
             let cfg = load_config(&cli)?;
             let runs: Vec<actions::Run> = actions::read_jsonl(&history.join("runs.jsonl"))?;
             let jobs: Vec<actions::Job> = actions::read_jsonl(&history.join("jobs.jsonl"))?;
@@ -840,6 +969,8 @@ fn real_main() -> Result<()> {
                 limit: *limit,
                 sample: *sample,
                 export_rows: export_rows.clone(),
+                tests: gate::testlog::load(&history.join("tests.jsonl"))?,
+                holdout_from: *holdout_from,
             };
             let report = replay::run(&cli.repo, &cfg, &runs, &jobs, &opts)?;
             let md = replay::markdown(&report);
@@ -892,10 +1023,7 @@ fn real_main() -> Result<()> {
             let c = cfg.checks.get(check).with_context(|| format!("no check named '{check}'"))?;
             let entry = gate::config::globset(&c.entrypoints)?;
             let entrypoints: Vec<String> = tree.files.keys().filter(|p| entry.is_match(p.as_str())).cloned().collect();
-            let opts = gate::imports::MapOptions {
-                generated: Some(gate::config::globset(&cfg.generated)?),
-                dynamic: c.dynamic_imports.iter().map(|(k, v)| Ok((gate::config::globset(&[k.clone()])?, gate::config::globset(v)?))).collect::<Result<_>>()?,
-            };
+            let opts = gate::imports::MapOptions::for_check(&cfg, c)?;
             let map = gate::imports::Importer::new().map(&repo, &tree, &graph, &opts, &entrypoints)?;
             println!("{} entrypoints reach {} files and {} whole packages", entrypoints.len(), map.files.len(), map.packages.len());
             println!("packages: {}", map.packages.iter().cloned().collect::<Vec<_>>().join(", "));
@@ -903,6 +1031,10 @@ fn real_main() -> Result<()> {
             map.unresolved.iter().for_each(|u| println!("  {u}"));
             println!("files with a dynamic import ({}):", map.dynamic.len());
             map.dynamic.iter().for_each(|u| println!("  {u}"));
+            println!("files that read files no `reads` entry names ({}); the tests reaching them always run:", map.undeclared_reads.len());
+            for u in &map.undeclared_reads {
+                println!("  {u} ({} tests)", map.entrypoints_reaching(&entrypoints, &[u.clone()].into()).len());
+            }
             if *files {
                 map.files.iter().for_each(|f| println!("{f}"));
             }

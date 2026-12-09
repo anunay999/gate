@@ -46,6 +46,15 @@ pub struct Row {
     pub keys: Vec<String>,
     /// The check's recent failure rate as the decision saw it.
     pub hist_fail: u32,
+    /// Changed documentation and config files.
+    pub doc_files: usize,
+    pub config_files: usize,
+    /// Change metadata from git (see `Meta`).
+    pub author: u32,
+    pub tokens: Vec<u32>,
+    pub lines: u64,
+    /// Estimated billed runner seconds of the check (shards rounded to the billing unit).
+    pub billed: u64,
 }
 
 /// The coarse location of a changed file: its first two directories, or "."
@@ -72,22 +81,87 @@ pub fn is_test_path(path: &str) -> bool {
         || name == "conftest.py"
 }
 
+pub fn is_doc_path(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    path.split('/').any(|seg| matches!(seg, "docs" | "doc")) || [".md", ".mdx", ".rst", ".txt"].iter().any(|e| name.ends_with(e)) || name.starts_with("license")
+}
+
+pub fn is_config_path(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    name.starts_with('.') || [".json", ".yml", ".yaml", ".toml", ".lock", ".ini", ".cfg"].iter().any(|e| name.ends_with(e)) || name == "dockerfile" || name == "makefile"
+}
+
 /// Changed-file summary shared by the export and the decide-time features.
+#[derive(Debug, Clone, Default)]
 pub struct DiffSummary {
     pub files: usize,
     pub test_files: usize,
+    pub doc_files: usize,
+    pub config_files: usize,
     pub keys: Vec<String>,
 }
 
 pub fn summarize(paths: impl IntoIterator<Item = String>) -> DiffSummary {
-    let (mut files, mut test_files) = (0, 0);
+    let mut d = DiffSummary::default();
     let mut keys = BTreeSet::new();
     for p in paths {
-        files += 1;
-        test_files += is_test_path(&p) as usize;
+        d.files += 1;
+        d.test_files += is_test_path(&p) as usize;
+        d.doc_files += is_doc_path(&p) as usize;
+        d.config_files += is_config_path(&p) as usize;
         keys.insert(path_key(&p));
     }
-    DiffSummary { files, test_files, keys: keys.into_iter().collect() }
+    d.keys = keys.into_iter().collect();
+    d
+}
+
+/// Buckets of the author id and of message tokens. Small and hashed, so the
+/// model file never holds a name.
+pub const AUTHOR_BUCKETS: u32 = 256;
+pub const TOKEN_BUCKETS: u32 = 4096;
+
+pub fn fnv32(s: &str) -> u32 {
+    s.bytes().fold(0x811c9dc5u32, |h, b| (h ^ b as u32).wrapping_mul(0x01000193))
+}
+
+/// Change metadata git alone can tell: who (as a bucket), what the subject
+/// says (as hashed token buckets) and how many lines changed.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Meta {
+    pub author: u32,
+    pub tokens: Vec<u32>,
+    pub lines: u64,
+}
+
+/// Token buckets of a commit subject: lowercase words of three letters or more.
+pub fn message_tokens(subject: &str) -> Vec<u32> {
+    let mut t: BTreeSet<u32> = BTreeSet::new();
+    for w in subject.split(|c: char| !c.is_ascii_alphabetic()) {
+        if w.len() >= 3 {
+            t.insert(fnv32(&w.to_ascii_lowercase()) % TOKEN_BUCKETS);
+        }
+    }
+    t.into_iter().take(16).collect()
+}
+
+/// Read `Meta` for `head` against `diff_base`. A field git cannot answer stays at its default.
+pub fn gather_meta(repo: &crate::git::Repo, diff_base: &str, head: &str) -> Meta {
+    let mut m = Meta::default();
+    if let Ok(out) = repo.git(&["log", "-1", "--format=%ae%n%s", head]) {
+        let mut lines = out.lines();
+        m.author = fnv32(&lines.next().unwrap_or("").trim().to_ascii_lowercase()) % AUTHOR_BUCKETS;
+        m.tokens = message_tokens(lines.next().unwrap_or(""));
+    }
+    if let Ok(out) = repo.git(&["diff", "--numstat", "--no-renames", diff_base, head]) {
+        for l in out.lines() {
+            let mut f = l.split('\t');
+            let a: u64 = f.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            let d: u64 = f.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            m.lines += a + d;
+        }
+    }
+    m
 }
 
 // ---------------------------------------------------------------------------
@@ -141,6 +215,163 @@ pub fn reason_ordinal(code: Code) -> Option<f64> {
 
 pub fn parse_code(s: &str) -> Option<Code> {
     serde_json::from_value(serde_json::Value::String(s.to_string())).ok()
+}
+
+/// Features of the evidence ranker (model schema 2). Each one is read from
+/// the decision's own inputs: the diff, the check's facts and the recorded
+/// `Evidence` (see `risk`).
+pub const FEATURES2: [&str; 47] = [
+    "checkTransRate", // the check's transitions per pull request run gate saw, smoothed
+    "checkFailRate", // the same for failures
+    "checkDecayed",  // the failure rate with older results decayed
+    "preRate7", "preRate21", // smoothed failure rate over the last 7 and 21 days
+    "preFail1", "preFail3", "preFail7", "preFail21", // pull request failures in the last 1, 3, 7, 21 days
+    "preTrans1", "preTrans3", "preTrans7", "preTrans21", // the same, transitions only
+    "mainFail1", "mainFail3", "mainFail7", "mainFail21", // main failures
+    "preRuns21",     // pull request runs in 21 days
+    "keyTrans7", "keyTrans21", "keyFail21", "keyRuns21", // the same per changed path key, summed
+    "keyRate",       // highest smoothed transition rate of a changed path key
+    "keyFailRate",   // highest smoothed failure rate of a changed path key
+    "topTrans21",    // most transitions under one changed top-level directory
+    "mainBroken",    // the latest main result of the check was a failure
+    "hoursSinceTrans", // hours since the check's last transition (21 days at most)
+    "prevPull",      // the latest result gate saw for the check in this pull request
+    "prevSameHash",  // the same, when the inputs were what they are now
+    "pushesBefore",  // earlier decisions of this pull request
+    "pullFailing",   // an earlier push of this pull request failed a check
+    "proximity", "reason", "recentFail",
+    "logFiles", "logLines", "pathKeys", "testShare", "docShare", "configShare",
+    "authorRate",    // transition rate of the author bucket
+    "tokenRate",     // highest transition rate of a message token bucket
+    "logMinutes",    // log2(1 + billed minutes of the check)
+    // Frozen in the model from the history it was trained on (every CI result,
+    // from before gate decided anything): schema 1's `checkRate`,
+    // `checkDecayed`, `pathRateMax` and `pathRateMean`.
+    "histRate", "histDecayed", "histPathMax", "histPathMean",
+];
+
+/// Feature groups, for ablations.
+pub const GROUPS2: [(&str, &[&str]); 8] = [
+    ("history frozen in the model", &["histRate", "histDecayed", "histPathMax", "histPathMean"]),
+    ("windowed check counts", &["checkTransRate", "checkFailRate", "checkDecayed", "preRate7", "preRate21", "preFail1", "preFail3", "preFail7", "preFail21", "preTrans1", "preTrans3", "preTrans7", "preTrans21", "preRuns21", "hoursSinceTrans"]),
+    ("main state", &["mainFail1", "mainFail3", "mainFail7", "mainFail21", "mainBroken"]),
+    ("per path key", &["keyTrans7", "keyTrans21", "keyFail21", "keyRuns21", "keyRate", "keyFailRate", "topTrans21"]),
+    ("same pull request", &["prevPull", "prevSameHash", "pushesBefore", "pullFailing"]),
+    ("change metadata", &["logFiles", "logLines", "pathKeys", "testShare", "docShare", "configShare"]),
+    ("author and message", &["authorRate", "tokenRate"]),
+    ("layer 1 and cost", &["proximity", "reason", "recentFail", "logMinutes"]),
+];
+
+pub fn feature2_index(name: &str) -> Option<usize> {
+    FEATURES2.iter().position(|f| *f == name)
+}
+
+/// Inputs of the schema-2 vector that come from the decision itself.
+pub struct Signals2<'a> {
+    pub reason: Option<Code>,
+    pub proximity: u32,
+    pub recent_fail_permille: Option<u32>,
+    pub diff: &'a DiffSummary,
+    pub billed_seconds: u64,
+    /// The frozen history rates (see the last four `FEATURES2`).
+    pub hist: [f64; 4],
+}
+
+fn opt_bool(b: Option<bool>) -> f64 {
+    b.map(|b| b as u8 as f64).unwrap_or(MISSING)
+}
+
+/// The schema-2 feature vector for one check. Evidence that was not recorded is missing.
+pub fn features2(ev: Option<&crate::risk::Evidence>, check: &str, cx: &Signals2) -> Vec<f64> {
+    let c = ev.and_then(|e| e.checks.get(check));
+    let n = |f: &dyn Fn(&crate::risk::CheckEvidence) -> u32| c.map(|c| f(c) as f64).unwrap_or(MISSING);
+    let files = cx.diff.files as f64;
+    let share = |k: usize| if cx.diff.files > 0 { k as f64 / files } else { 0.0 };
+    let mut v = Vec::with_capacity(FEATURES2.len());
+    v.push(c.map(|c| (c.total_trans as f64 + 1.0) / (c.total_runs as f64 + 50.0)).unwrap_or(MISSING));
+    v.push(c.map(|c| (c.total_fails as f64 + 1.0) / (c.total_runs as f64 + 50.0)).unwrap_or(MISSING));
+    v.push(c.map(|c| c.decayed as f64 / 1000.0).unwrap_or(MISSING));
+    for i in [2, 3] {
+        v.push(c.map(|c| (c.pre_fail[i] as f64 + 0.5) / (c.pre_runs[i] as f64 + 10.0)).unwrap_or(MISSING));
+    }
+    for i in 0..4 {
+        v.push(n(&|c| c.pre_fail[i]));
+    }
+    for i in 0..4 {
+        v.push(n(&|c| c.pre_trans[i]));
+    }
+    for i in 0..4 {
+        v.push(n(&|c| c.main_fail[i]));
+    }
+    v.push(n(&|c| c.pre_runs[3]));
+    v.push(n(&|c| c.key_trans7));
+    v.push(n(&|c| c.key_trans21));
+    v.push(n(&|c| c.key_fail21));
+    v.push(n(&|c| c.key_runs21));
+    v.push(c.map(|c| c.key_rate as f64 / 1000.0).unwrap_or(MISSING));
+    v.push(c.map(|c| c.key_fail_rate as f64 / 1000.0).unwrap_or(MISSING));
+    v.push(n(&|c| c.top_trans21));
+    v.push(opt_bool(c.and_then(|c| c.main_broken)));
+    v.push(c.and_then(|c| c.hours_since_trans).map(|h| h as f64).unwrap_or(MISSING));
+    v.push(opt_bool(c.and_then(|c| c.prev)));
+    v.push(opt_bool(c.and_then(|c| c.prev_same_hash)));
+    v.push(ev.map(|e| e.pushes as f64).unwrap_or(MISSING));
+    v.push(opt_bool(ev.and_then(|e| e.pull_failing)));
+    v.push(cx.proximity as f64 / 100.0);
+    v.push(cx.reason.and_then(reason_ordinal).unwrap_or(MISSING));
+    v.push(cx.recent_fail_permille.map(|p| p.min(1000) as f64 / 1000.0).unwrap_or(MISSING));
+    v.push(log2_1p(files));
+    v.push(ev.map(|e| log2_1p(e.meta.lines as f64)).unwrap_or(MISSING));
+    v.push(cx.diff.keys.len() as f64);
+    v.push(share(cx.diff.test_files));
+    v.push(share(cx.diff.doc_files));
+    v.push(share(cx.diff.config_files));
+    v.push(ev.map(|e| e.author_rate as f64 / 1000.0).unwrap_or(MISSING));
+    v.push(ev.and_then(|e| e.token_rate).map(|r| r as f64 / 1000.0).unwrap_or(MISSING));
+    v.push(log2_1p((cx.billed_seconds / 60) as f64));
+    v.extend(cx.hist);
+    debug_assert_eq!(v.len(), FEATURES2.len());
+    v
+}
+
+/// Isotonic calibration: (lowest raw probability of a block, observed rate of
+/// the block), ascending. Fit by pool-adjacent-violators.
+pub fn fit_isotonic(points: &[(f64, bool, f64)]) -> Vec<[f64; 2]> {
+    let mut p: Vec<(f64, bool, f64)> = points.to_vec();
+    p.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    // blocks: (start raw, sum y*w, sum w)
+    let mut blocks: Vec<(f64, f64, f64)> = Vec::new();
+    for (x, y, w) in p {
+        blocks.push((x, if y { w } else { 0.0 }, w));
+        while blocks.len() >= 2 {
+            let (a, b) = (blocks[blocks.len() - 2], blocks[blocks.len() - 1]);
+            if a.1 / a.2 >= b.1 / b.2 {
+                blocks.pop();
+                let last = blocks.last_mut().unwrap();
+                last.1 += b.1;
+                last.2 += b.2;
+            } else {
+                break;
+            }
+        }
+    }
+    let mut out: Vec<[f64; 2]> = blocks.into_iter().map(|(x, k, n)| [round6(x), round6(k / n)]).collect();
+    if let Some(f) = out.first_mut() {
+        f[0] = 0.0;
+    }
+    out
+}
+
+pub fn apply_isotonic(cal: &[[f64; 2]], p: f64) -> f64 {
+    if cal.is_empty() {
+        return p;
+    }
+    let i = cal.partition_point(|c| c[0] <= p);
+    cal[i.max(1) - 1][1]
+}
+
+pub fn round6(v: f64) -> f64 {
+    (v * 1e6).round() / 1e6
 }
 
 /// Frozen per-check statistics a model carries.
@@ -595,14 +826,28 @@ pub struct Model {
     pub features: Vec<String>,
     pub booster: Booster,
     /// Failure rate over all checks, the fallback for a check with no history.
+    #[serde(default)]
     pub prior: f64,
+    #[serde(default)]
     pub checks: BTreeMap<String, CheckStats>,
     /// check -> path key -> smoothed failure rate when that key changed.
+    #[serde(default)]
     pub paths: BTreeMap<String, BTreeMap<String, f64>>,
+    #[serde(default)]
     pub flaky: FlakyModel,
     /// Share of total split gain per feature.
     pub importance: BTreeMap<String, f64>,
     pub trained: TrainInfo,
+    /// Schema 2: isotonic calibration of the trees' probability (see `fit_isotonic`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub calibration: Vec<[f64; 2]>,
+    /// Schema 2: what a failure found only at the ready tier costs, in billed
+    /// runner minutes (the wasted ready run plus one more push), from history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub late_cost_minutes: Option<f64>,
+    /// Schema 2: what the trees predict ("transition" or "failure").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     /// sha256 of the file's bytes; named in every record decided with it.
     #[serde(skip)]
     pub hash: String,
@@ -617,14 +862,16 @@ impl Model {
 
     pub fn parse(bytes: &[u8]) -> Result<Model> {
         let mut m: Model = serde_json::from_slice(bytes).context("model.json is not a gate model")?;
-        if m.schema != 1 {
-            bail!("unsupported model schema {} (this engine reads 1)", m.schema);
+        if m.schema != 1 && m.schema != 2 {
+            bail!("unsupported model schema {} (this engine reads 1 and 2)", m.schema);
         }
+        let names: &[&str] = if m.schema == 2 { &FEATURES2 } else { &FEATURES };
+        let index = |n: &str| names.iter().position(|f| *f == n);
         // Trees index columns by position in `feature_names`; map them onto this engine's order.
         let remap: Vec<usize> = m
             .feature_names
             .iter()
-            .map(|n| feature_index(n).with_context(|| format!("the model uses feature '{n}', which this engine does not compute")))
+            .map(|n| index(n).with_context(|| format!("the model uses feature '{n}', which this engine does not compute")))
             .collect::<Result<_>>()?;
         for t in &mut m.booster.trees {
             for n in &mut t.nodes {
@@ -634,10 +881,10 @@ impl Model {
             }
         }
         for f in &m.features {
-            feature_index(f).with_context(|| format!("unknown feature '{f}'"))?;
+            index(f).with_context(|| format!("unknown feature '{f}'"))?;
         }
-        m.feature_names = FEATURES.iter().map(|s| s.to_string()).collect();
-        m.mask = FEATURES.iter().map(|f| m.features.iter().any(|g| g == f)).collect();
+        m.feature_names = names.iter().map(|s| s.to_string()).collect();
+        m.mask = names.iter().map(|f| m.features.iter().any(|g| g == f)).collect();
         m.hash = format!("sha256:{:x}", Sha256::digest(bytes));
         Ok(m)
     }
@@ -646,15 +893,25 @@ impl Model {
         Model::parse(&std::fs::read(path).with_context(|| format!("reading {}", path.display()))?).with_context(|| format!("in {}", path.display()))
     }
 
-    /// P(check fails) for a feature vector in `FEATURES` order.
-    pub fn prob(&self, x: &[f64; 13]) -> f64 {
-        let mut v = *x;
+    /// P(check fails) for a feature vector in this schema's order (`FEATURES`
+    /// or `FEATURES2`), calibrated when the model carries a calibration.
+    pub fn prob(&self, x: &[f64]) -> f64 {
+        let mut v = x.to_vec();
         for (i, keep) in self.mask.iter().enumerate() {
             if !keep {
                 v[i] = MISSING;
             }
         }
-        self.booster.prob(&v)
+        apply_isotonic(&self.calibration, self.booster.prob(&v))
+    }
+
+    /// Seconds of a late discovery for the expected-cost rule: the config's
+    /// value, else the model's. Schema 2 only; None keeps the budget rule.
+    pub fn late_cost_seconds(&self, config_minutes: Option<u64>) -> Option<u64> {
+        if self.schema != 2 {
+            return None;
+        }
+        config_minutes.map(|m| m * 60).or_else(|| self.late_cost_minutes.map(|m| (m * 60.0).round() as u64))
     }
 
     pub fn features_for(&self, check: &str, cx: &Signals) -> [f64; 13] {
@@ -665,7 +922,11 @@ impl Model {
 /// `.gate/model.json`, if present. A file that does not load is reported and
 /// ignored: the engine falls back to the formula, and the policy hash says so.
 pub fn load_optional(gate_dir: &Path) -> Option<Model> {
-    let path = gate_dir.join(MODEL_FILE);
+    load_optional_file(&gate_dir.join(MODEL_FILE))
+}
+
+pub fn load_optional_file(path: &Path) -> Option<Model> {
+    let path = path.to_path_buf();
     if !path.exists() {
         return None;
     }
@@ -686,13 +947,22 @@ pub fn formula_score(fail_permille: u32, proximity: u32) -> u32 {
     (fail_permille.min(1000) * 60 / 1000) + proximity * 40 / 100
 }
 
-/// Ranking score of one deferred check for this diff, 0-100. With a model it
-/// is P(the check fails) in percent; without, the formula.
-pub fn rank_score(cfg: &crate::config::Config, facts: &Facts, id: &str, hist: Option<Hist>, f: &CheckFacts) -> u32 {
+/// Ranking score of one deferred check for this diff, in thousandths. With a
+/// schema-2 model it is P(the check fails, or newly breaks with a model trained
+/// on transitions), calibrated; with a schema-1
+/// model P(the check fails) rounded to whole percent; without a model, the
+/// formula (also in whole percent, times ten).
+pub fn rank_score(cfg: &crate::config::Config, facts: &Facts, id: &str, hist: Option<Hist>, f: &CheckFacts, evidence: Option<&crate::risk::Evidence>, billed_seconds: u64) -> u32 {
     let Some(model) = cfg.model.as_deref() else {
-        return formula_score(hist.map(|h| h.fail_permille).unwrap_or(0), f.proximity);
+        return formula_score(hist.map(|h| h.fail_permille).unwrap_or(0), f.proximity) * 10;
     };
     let diff = summarize(facts.changed.iter().map(|c| c.path.clone()));
+    if model.schema == 2 {
+        let h = model.features_for(id, &Signals { reason: None, proximity: 0, recent_fail_permille: None, diff: &diff, hours_since_fail: None, prev_pull_failed: None });
+        let cx = Signals2 { reason: f.reason.as_ref().map(|r| r.code), proximity: f.proximity, recent_fail_permille: hist.map(|h| h.fail_permille), diff: &diff, billed_seconds, hist: [h[0], h[1], h[4], h[5]] };
+        let p = model.prob(&features2(evidence, id, &cx));
+        return ((p * 1000.0) + 0.5).floor().clamp(0.0, 1000.0) as u32;
+    }
     let cx = Signals {
         reason: f.reason.as_ref().map(|r| r.code),
         proximity: f.proximity,
@@ -703,7 +973,7 @@ pub fn rank_score(cfg: &crate::config::Config, facts: &Facts, id: &str, hist: Op
     };
     let p = model.prob(&model.features_for(id, &cx));
     // Rounded through integers so the record holds the same digits everywhere.
-    ((p * 100.0) + 0.5).floor().clamp(0.0, 100.0) as u32
+    ((p * 100.0) + 0.5).floor().clamp(0.0, 100.0) as u32 * 10
 }
 
 /// P(a failure of this check would be flaky), in hundredths, when a model is present.
