@@ -2,17 +2,21 @@
 
 # gate
 
-### Run only the CI your diff needs. Prove it never missed a failure.
+### Half the CI. Zero missed failures.
+
+**gate reads your diff and runs only the checks it can break.**<br>
+**54% fewer runner minutes · 0 missed failures · decided in 39 ms**<sup>*</sup>
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/anunay999/gate/main/install.sh | sh
+```
 
 [![CI](https://github.com/anunay999/gate/actions/workflows/ci.yml/badge.svg)](https://github.com/anunay999/gate/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 ![Rust](https://img.shields.io/badge/built_with-Rust-orange.svg)
 ![GitHub Actions](https://img.shields.io/badge/runs_on-GitHub_Actions-2088FF.svg)
 
-**One Rust binary. Reads a diff, decides which checks must run, explains every skip,<br>
-and replays your real CI history to show what it would have missed: zero.**
-
-[Quickstart](#-try-it-in-a-few-minutes) · [How it works](#-how-it-decides) · [Prove it](#-prove-it-on-your-own-history) · [For agents](#-built-for-coding-agents) · [Compare](#-how-it-compares)
+[Quickstart](#-try-it-in-60-seconds) · [How it works](#-how-it-decides) · [Prove it](#-prove-it-on-your-own-history) · [For agents](#-built-for-coding-agents) · [Compare](#-how-it-compares)
 
 </div>
 
@@ -42,7 +46,7 @@ cannot prove still runs.**
 | **100%** | of failures caught at the push stage |
 | **39 ms** | p95 time to decide |
 
-<sub>Synthetic benchmark: 8 packages, 30 pull requests, known ground truth. It runs in `cargo test`. Public-repo rows come from <a href="docs/BENCH.md">the bench harness</a>.</sub>
+<sub>* Synthetic benchmark: 8 packages, 30 pull requests, known ground truth. It runs in `cargo test`. Public-repo rows come from <a href="docs/BENCH.md">the bench harness</a>.</sub>
 
 ## ✨ What makes it different
 
@@ -62,12 +66,12 @@ cannot prove still runs.**
 - ⚡ **Fast and local.** No daemon, no service, no account. Reads git objects
   directly, so a historical commit needs no checkout or install.
 
-## 🚀 Try it in a few minutes
+## 🚀 Try it in 60 seconds
 
-Needs Rust, git, Node and Python 3. The first `cargo install` takes about two minutes to compile.
+The demo needs git, Node and Python 3 (the example's tests use `node --test` and `unittest`).
 
 ```bash
-cargo install --git https://github.com/anunay999/gate
+curl -fsSL https://raw.githubusercontent.com/anunay999/gate/main/install.sh | sh
 git clone https://github.com/anunay999/gate
 cp -r gate/examples/monorepo /tmp/demo && cd /tmp/demo
 git init -q -b main && git add -A && git commit -qm baseline
@@ -100,6 +104,10 @@ Other changes in the same example (real output):
 | Same content again after a passing `gate check` | `skip 3 × LEDGER_HIT` |
 
 ## 📦 Use it in your repo
+
+Prebuilt binaries for macOS and Linux (x86_64, arm64). The script installs to
+`~/.local/bin`; set `GATE_INSTALL_DIR` or `GATE_VERSION` to change that. Other
+platforms: `cargo install --git https://github.com/anunay999/gate`.
 
 ```bash
 gate init      # writes ci.config.json (every check in shadow) and .github/workflows/gate.yml
