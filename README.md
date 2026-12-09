@@ -1,6 +1,9 @@
 <div align="center">
 
-# gate
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+  <img alt="gate" src="assets/logo-light.svg" width="360">
+</picture>
 
 ### Half the CI. Zero missed failures.
 
@@ -16,7 +19,7 @@ curl -fsSL https://raw.githubusercontent.com/anunay999/gate/main/install.sh | sh
 ![Rust](https://img.shields.io/badge/built_with-Rust-orange.svg)
 ![GitHub Actions](https://img.shields.io/badge/runs_on-GitHub_Actions-2088FF.svg)
 
-[Quickstart](#-try-it-in-60-seconds) · [How it works](#-how-it-decides) · [Prove it](#-prove-it-on-your-own-history) · [For agents](#-built-for-coding-agents) · [Compare](#-how-it-compares)
+[Quickstart](#-try-it-in-60-seconds) · [How it works](#-how-it-decides) · [Prove it](#-prove-it-on-your-own-history) · [For agents](#-built-for-coding-agents) · [Why gate](#why-not-the-tools-you-already-have)
 
 </div>
 
@@ -228,17 +231,51 @@ STRUCTURE math:test
           fix: It is fast enough to give its answer earlier. Set `from` to "local" (config change: needs review)
 ```
 
-## ⚖️ How it compares
+## Why not the tools you already have?
 
-gate composes with these: a check's `command` can be `turbo run`, `nx run` or `bazel test`.
+Every existing approach makes you pick two of three: **cheap to adopt**,
+**precise**, **safe to trust**. gate is built to give you all three.
 
-| Tool | Better than gate at | Where gate differs |
-| --- | --- | --- |
-| `paths:` filters | Zero setup | No transitive dependencies, no test-file level, and the pending-required-check trap |
-| Nx / Turborepo affected | Task orchestration, remote caching, plugins for many languages | Goes below project level to test files, explains every skip, replays history |
-| Bazel, Pants, Buck | Hermetic, exact dependency graphs and remote execution. If you have one, it is more precise | For repos that will not adopt a build system; reads existing manifests and imports |
-| Merge queues | Ordering and batching merges | gate decides what runs; its ready stage triggers on `merge_group` |
-| ML predictive test selection | Skipping more on very large suites | No model in the safety path: rules decide, statistics only once a rule has earned trust |
+**Path filters are cheap but blind.** They match file globs, so a change to a
+shared library doesn't trigger the services that import it. They also break
+required checks: a skipped workflow leaves the check "pending" forever.
+→ gate follows imports across packages, plus the cross-language edges you
+declare, and its required check always reports.
+
+**Affected-project graphs stop at the project.** Touch one file in a package and
+every test in that package runs, plus every package that depends on it.
+→ gate goes one level deeper, down to *the test files that import the changed
+file*. In the demo, one changed line runs 1 of 2 test files, not the whole suite.
+
+**Hermetic build systems are precise but expensive.** They know the exact
+dependency graph because you rewrote your build to declare it. Most teams never
+finish that migration. If you have one, use it: it is more precise than gate.
+→ gate reads what you already have (`package.json`, `pyproject.toml`, import
+statements) and needs no build rewrite. `gate init` gets you running in minutes.
+
+**ML test selection is precise but unauditable.** It skips on a probability. When
+it misses a break, nobody can say why, and nobody can prove it won't happen again.
+→ gate never skips on a guess. Every skip has a fixed reason code you can read,
+and every decision replays byte for byte.
+
+### What only gate does
+
+- 🔬 **Proves itself before it skips anything.** It replays your real CI history
+  and counts every failure it would have missed, with a statistical bound per
+  check. Other tools ask for your trust; gate lets you measure the risk first.
+- 🧪 **Trust is earned per check.** New checks run in shadow mode. A check is
+  allowed to skip only after real failures with zero misses, and loses that the
+  first time it misses.
+- 🛡️ **Unknown means run.** A file no rule claims or an import it can't resolve
+  widens the decision, never narrows it.
+- ♻️ **Same content never runs twice.** A rebase, rerun or release PR with
+  identical content reuses the earlier pass, with no cache server to run.
+- 🤖 **Agents can use it but can't loosen it.** Anything that lets a check skip
+  is a config change behind code review. An agent can propose it; only a human
+  can approve it.
+
+gate works alongside your build tool. A check's `command` can be any script,
+task runner or build-system target.
 
 ## 📊 Benchmarks
 
