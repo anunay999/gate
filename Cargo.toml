@@ -2,7 +2,7 @@
 name = "gate"
 version = "0.1.0"
 edition = "2021"
-description = "Decision engine for CI in agent-heavy monorepos: what must run, where, and why."
+description = "Run only the CI your diff needs, and prove it: test selection with reason codes and replayable decisions."
 license = "Apache-2.0"
 
 [[bin]]
