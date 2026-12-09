@@ -194,35 +194,88 @@ impl Record {
         s
     }
 
-    pub fn summary(&self) -> String {
+    /// The decision for people: what runs and why in plain words, the code for grepping.
+    pub fn summary(&self, color: bool) -> String {
+        let st = Style(color);
+        let width = self.run.iter().map(|r| r.check.len()).chain(self.skipped.iter().map(|s| s.check.len())).max().unwrap_or(0);
+        let files = if self.inputs.changed_files == 1 { "file" } else { "files" };
         let mut out = format!(
-            "gate: tier {} · {} changed files · {} run, {} skipped · ~{} runner min, ~{}s wall, ~${:.2}\n",
-            self.inputs.tier.as_str(),
+            "\n  {}  {} · {} {files} changed · {} · {}\n        {}\n\n",
+            st.accent("gate"),
+            st.bold(self.inputs.tier.as_str()),
             self.inputs.changed_files,
-            self.run.len(),
-            self.skipped.len(),
-            self.estimate.runner_minutes,
-            self.estimate.wall_seconds,
-            self.estimate.usd
+            st.accent(&format!("{} run", self.run.len())),
+            format!("{} skipped", self.skipped.len()),
+            st.dim(&if self.run.is_empty() {
+                "nothing to run".to_string()
+            } else {
+                format!("~{} runner min · ~{}s wall · ~${:.2}", self.estimate.runner_minutes, self.estimate.wall_seconds, self.estimate.usd)
+            }),
         );
         for r in &self.run {
-            let files = match (&r.files, r.files_total) {
-                (Some(f), Some(t)) => format!(" [{} of {} test files]", f.len(), t),
-                _ => String::new(),
-            };
-            out.push_str(&format!("  run   {:<40} {}{}\n", r.check, describe(&r.reason), files));
+            let mut why = phrase(&r.reason);
+            if let (Some(f), Some(t)) = (&r.files, r.files_total) {
+                why.push_str(&format!(" · {} of {t} test files", f.len()));
+            }
+            out.push_str(&format!("  {} {:<width$}  {why}  {}\n", st.accent("●"), r.check, st.dim(&code_name(r.reason.code))));
         }
-        let mut by_code: BTreeMap<Code, usize> = BTreeMap::new();
+        // ponytail: one line per skipped check; group by reason if repos with hundreds of checks find it long.
         for s in &self.skipped {
-            *by_code.entry(s.reason.code).or_default() += 1;
-        }
-        for (code, n) in by_code {
-            out.push_str(&format!("  skip  {n} × {}\n", code_name(code)));
+            out.push_str(&format!("  {} {}\n", st.dim("○"), st.dim(&format!("{:<width$}  {}", s.check, phrase(&s.reason)))));
         }
         for f in &self.fallbacks {
-            out.push_str(&format!("  fallback {} {} ({}): {}\n", f.check, f.code, f.count, f.examples.join(", ")));
+            out.push_str(&format!("  {} {}  {} ({}): {}\n", st.warn("!"), f.check, f.code, f.count, f.examples.join(", ")));
         }
+        out.push_str(&format!("\n  {}  gate decide --explain <check>\n\n", st.dim("why?")));
         out
+    }
+}
+
+/// ANSI styling that is a no-op when color is off.
+#[derive(Clone, Copy)]
+pub struct Style(pub bool);
+
+impl Style {
+    fn paint(self, code: &str, s: &str) -> String {
+        if self.0 { format!("\x1b[{code}m{s}\x1b[0m") } else { s.to_string() }
+    }
+    pub fn accent(self, s: &str) -> String { self.paint("1;38;5;208", s) }
+    pub fn bold(self, s: &str) -> String { self.paint("1", s) }
+    pub fn dim(self, s: &str) -> String { self.paint("2", s) }
+    pub fn ok(self, s: &str) -> String { self.paint("32", s) }
+    pub fn fail(self, s: &str) -> String { self.paint("1;31", s) }
+    pub fn warn(self, s: &str) -> String { self.paint("33", s) }
+}
+
+/// The reason in plain words, for people. `describe` keeps the exact form.
+pub fn phrase(r: &Reason) -> String {
+    let files = match r.files.as_slice() {
+        [] => String::new(),
+        [f, ..] if r.files.len() + r.more > 1 => format!("{f} +{} more", r.files.len() + r.more - 1),
+        [f, ..] => f.clone(),
+    };
+    let detail = r.detail.clone().unwrap_or_default();
+    match r.code {
+        Code::GlobalInvalidator => format!("global file changed: {files}"),
+        Code::UnclaimedFile => format!("no rule or project owns {files}, so it runs"),
+        Code::RuleMatch if !detail.is_empty() => format!("rule ({detail}): {files}"),
+        Code::RuleMatch => format!("a path rule names it: {files}"),
+        Code::DatabaseChanged => format!("database schema changed: {files}"),
+        Code::DeclaredInputChanged => format!("declared input changed: {files}"),
+        Code::Always => "always runs".into(),
+        Code::ProjectChanged => format!("project changed: {files}"),
+        Code::DependencyChanged => format!("a dependency changed: {files}"),
+        Code::DeclaredEdge => detail.replace(" -> ", " → "),
+        Code::TestFileChanged => format!("test file changed: {files}"),
+        Code::TestImportsChangedFile => format!("its tests import {files}"),
+        Code::UnmappedFileInScope => format!("non-code file next to its tests: {files}"),
+        Code::MapFallback => "import map incomplete, so the whole suite runs".into(),
+        Code::RankedHighRisk => format!("pulled forward: likely to fail (score {:.2})", r.score.unwrap_or_default()),
+        Code::ShadowMode => "shadow mode: not enforced yet".into(),
+        Code::NotAffected => "not affected".into(),
+        Code::LedgerHit => "already passed with this exact content".into(),
+        Code::CacheHit => "cache hit".into(),
+        Code::DeferredToTier => format!("waits for the {} stage", r.tier.map(|t| t.as_str()).unwrap_or("later")),
     }
 }
 

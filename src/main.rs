@@ -1,7 +1,8 @@
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use gate::config::{Config, Tier, CONFIG_FILES};
-use gate::record::{describe, Layer, Record};
+use gate::record::{describe, Layer, Record, Style};
+use std::io::IsTerminal;
 use gate::{actions, cost, generate, git::Repo, ledger::Ledger, replay, shard};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -589,7 +590,7 @@ fn real_main() -> Result<()> {
             if *json {
                 print!("{}", record.to_json());
             } else {
-                eprint!("{}", record.summary());
+                eprint!("{}", record.summary(color()));
             }
             if *github {
                 write_github_output(&cfg, &record)?;
@@ -605,7 +606,8 @@ fn real_main() -> Result<()> {
             let mut ledger = Ledger::open(&gate_dir(&cli).join("ledger.jsonl"))?;
             let history = gate::load_history(&gate_dir(&cli).join("history.json"))?;
             let record = gate::decide_at(&repo, &cfg, &base, &head, tier, "local", &ledger, &history)?;
-            eprint!("{}", record.summary());
+            let st = Style(color());
+            eprint!("{}", record.summary(st.0));
             let mut failed = Vec::new();
             for item in &record.run {
                 let command = &cfg.checks[&item.check].command;
@@ -614,18 +616,31 @@ fn real_main() -> Result<()> {
                     println!("{command}{}", if files.is_empty() { String::new() } else { format!("  # GATE_FILES={files}") });
                     continue;
                 }
-                eprintln!("gate: {} · {command}", item.check);
-                if sh(&cli.repo, command, &[("GATE_FILES", files)])? == 0 {
+                eprintln!("  {} {}  {}", st.accent("▶"), st.bold(&item.check), st.dim(command));
+                let started = std::time::Instant::now();
+                let code = sh(&cli.repo, command, &[("GATE_FILES", files)])?;
+                let took = format!("{:.1}s", started.elapsed().as_secs_f64());
+                if code == 0 {
                     // The same inputs in CI are now a ledger hit.
                     ledger.add(&item.check, &item.hash, "local")?;
+                    eprintln!("  {} {}  {}\n", st.ok("✓"), item.check, st.dim(&format!("passed in {took}")));
                 } else {
-                    eprintln!("gate: FAIL {} · rerun: {command} · why it ran: gate decide --explain {}", item.check, item.check);
+                    eprintln!("  {} {}  {}", st.fail("✗"), st.bold(&item.check), st.fail(&format!("failed after {took}")));
+                    eprintln!("      {}  {command}\n      {}  gate decide --explain {}\n", st.dim("rerun"), st.dim("why  "), item.check);
                     failed.push(item.check.clone());
                 }
             }
-            if !failed.is_empty() {
-                bail!("{} of {} checks failed: {}", failed.len(), record.run.len(), failed.join(", "));
+            if *dry_run {
+                return Ok(());
             }
+            let n = record.run.len();
+            let checks = if n == 1 { "check" } else { "checks" };
+            if !failed.is_empty() {
+                eprintln!("  {} {}\n", st.fail("✗"), st.fail(&format!("{} of {n} {checks} failed: {}", failed.len(), failed.join(", "))));
+                std::process::exit(2);
+            }
+            let done = if n == 0 { "nothing to run".to_string() } else { format!("{n} {checks} passed") };
+            eprintln!("  {} {}\n", st.ok("✓"), st.ok(&done));
             Ok(())
         }
         Cmd::Run { record, check, shard: shard_arg } => {
@@ -1012,4 +1027,9 @@ fn verify(cli: &Cli, cfg: &Config, artifacts: &Path, head: &str, name: Option<&s
         }
     }
     Ok(problems)
+}
+
+/// Color only for a person at a terminal; NO_COLOR turns it off.
+fn color() -> bool {
+    std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none()
 }

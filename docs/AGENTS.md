@@ -17,7 +17,7 @@ same content. Add `--dry-run` to see the commands without running them, or
 ## Why did (or didn't) something run?
 
 ```bash
-gate decide --tier ready            # summary: every check, run or skip, with its reason code
+gate decide --tier ready            # summary: every check, run or skip, and why (--json: reason codes)
 gate decide --explain <check>       # why one check runs or is skipped
 gate decide --tier ready --json     # the full decision record, for parsing
 ```

@@ -23,13 +23,9 @@ curl -fsSL https://raw.githubusercontent.com/anunay999/gate/main/install.sh | sh
 
 </div>
 
-```console
-$ gate decide --tier ready --base main --head WORKTREE
-gate: tier ready · 1 changed files · 2 run, 2 skipped · ~2 runner min, ~60s wall, ~$0.01
-  run   pricing:test     TEST_IMPORTS_CHANGED_FILE: services/pricing/pricing/tax.py [1 of 2 test files]
-  run   web:unit         DECLARED_EDGE (web -> pricing: web calls the pricing service over HTTP): services/pricing/pricing/tax.py
-  skip  2 × NOT_AFFECTED
-```
+<p align="center">
+  <img alt="gate decide: one Python file changed, so 2 of 4 checks run, each with the reason, and 2 are skipped" src="assets/demo-decide.png" width="820">
+</p>
 
 ## Why
 
@@ -90,23 +86,34 @@ gate check --changed --base main                       # run exactly that, local
 test file that imports `tax.py`:
 
 ```console
-gate: pricing:test · cd services/pricing && python3 -m unittest ...
-gate: FAIL pricing:test · rerun: cd services/pricing && python3 -m unittest ... · why it ran: gate decide --explain pricing:test
-gate: web:unit · node --test apps/web/test/unit.test.mjs
-gate: 1 of 2 checks failed: pricing:test
+  ▶ pricing:test  cd services/pricing && python3 -m unittest ...
+  ✗ pricing:test  failed after 0.0s
+      rerun  cd services/pricing && python3 -m unittest ...
+      why    gate decide --explain pricing:test
+
+  ▶ web:unit  node --test apps/web/test/unit.test.mjs
+  ✓ web:unit  passed in 0.1s
+
+  ✗ 1 of 2 checks failed: pricing:test
 ```
 
-Other changes in the same example (real output):
+Colors show at a terminal; piped output and `NO_COLOR=1` print plain text, and
+`--json` gives agents the full record.
+
+Other changes in the same example:
 
 | Change | Decision |
 | --- | --- |
-| `docs/notes.md` | `skip 4 × NOT_AFFECTED` (a `none` rule claims docs) |
+| `docs/notes.md` | nothing to run: 4 × `NOT_AFFECTED` (a `none` rule claims docs) |
 | `apps/web/src/banner.mjs` (no test imports it) | `web:unit` runs, `web:integration` skipped |
 | `apps/web/test/fixtures/catalog.json` | `web:integration` runs whole: `UNMAPPED_FILE_IN_SCOPE` |
 | `Makefile` (no project owns it) | all 4 run: `UNCLAIMED_FILE: Makefile` |
-| Same content again after a passing `gate check` | `skip 3 × LEDGER_HIT` |
+| Same content again after a passing `gate check` | 3 × `LEDGER_HIT`: already passed with this exact content |
 
 ## 📦 Use it in your repo
+
+gate runs its own CI: see [`ci.config.json`](ci.config.json) and the
+[generated workflow](.github/workflows/gate.yml). A docs-only pull request here runs nothing.
 
 Prebuilt binaries for macOS and Linux (x86_64, arm64). The script installs to
 `~/.local/bin`; set `GATE_INSTALL_DIR` or `GATE_VERSION` to change that. Other
