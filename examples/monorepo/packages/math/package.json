@@ -1,0 +1,1 @@
+{ "name": "@example/math", "version": "0.0.0", "type": "module", "scripts": { "test": "node --test packages/math/index.test.mjs" } }

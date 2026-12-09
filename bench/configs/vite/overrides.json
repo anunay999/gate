@@ -1,0 +1,4 @@
+{
+  "ciIgnoreJobs": ["Get changed files", "Build & Test Passed or Skipped", "Build & Test Failed"],
+  "ciInfraSteps": ["Checkout", "Install pnpm*", "Install Playwright", "Cache Playwright's binary", "(non-windows) *", "(windows) *"]
+}

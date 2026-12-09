@@ -1,0 +1,6 @@
+{
+  "checks": {
+    "astro:test": { "ciJobs": ["Test (astro)*"] }
+  },
+  "ciInfraSteps": ["Checkout", "Disable git crlf", "Setup *", "Install dependencies"]
+}

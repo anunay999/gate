@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Build and test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+      # The seeded-regression tests run the example monorepo's real commands.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: cargo test --release --locked
+      - name: The example's generated workflow matches its config
+        run: |
+          cp -r examples/monorepo "$RUNNER_TEMP/example"
+          cd "$RUNNER_TEMP/example"
+          git init -q -b main && git add -A
+          git -c user.name=ci -c user.email=ci@example.com commit -q -m baseline
+          "$GITHUB_WORKSPACE/target/release/gate" generate
+          "$GITHUB_WORKSPACE/target/release/gate" generate --check

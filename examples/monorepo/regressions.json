@@ -1,0 +1,51 @@
+[
+  {
+    "name": "shared library returns the wrong sum",
+    "file": "packages/math/index.mjs", "find": "a + b", "replace": "a - b",
+    "fails": ["math:test", "web:unit", "web:integration"],
+    "skipped": ["pricing:test"],
+    "files": { "web:integration": ["apps/web/test/cart.integration.test.mjs"] }
+  },
+  {
+    "name": "search stops ignoring case",
+    "file": "apps/web/src/search.mjs", "find": "i.name.toLowerCase()", "replace": "i.name",
+    "fails": ["web:integration"],
+    "skipped": ["math:test", "pricing:test"],
+    "files": { "web:integration": ["apps/web/test/search.integration.test.mjs"] }
+  },
+  {
+    "name": "fixture price changes under a test that reads it from disk",
+    "file": "apps/web/test/fixtures/catalog.json", "find": "19.99", "replace": "29.99",
+    "fails": ["web:integration"],
+    "skipped": ["math:test", "pricing:test"],
+    "files": {}
+  },
+  {
+    "name": "tax rate changes in the Python service",
+    "file": "services/pricing/pricing/tax.py", "find": "RATE = 0.2", "replace": "RATE = 0.25",
+    "fails": ["pricing:test"],
+    "skipped": ["math:test"],
+    "files": { "pricing:test": ["services/pricing/tests/test_tax.py"] }
+  },
+  {
+    "name": "discount math changes under both Python test files",
+    "file": "services/pricing/pricing/core.py", "find": "percent / 100", "replace": "percent / 10",
+    "fails": ["pricing:test"],
+    "skipped": ["math:test"],
+    "files": {}
+  },
+  {
+    "name": "a file no test imports changes",
+    "file": "apps/web/src/banner.mjs", "find": "$50", "replace": "$75",
+    "fails": [],
+    "skipped": ["web:integration", "math:test", "pricing:test"],
+    "files": {}
+  },
+  {
+    "name": "docs change",
+    "file": "docs/notes.md", "find": "# Notes", "replace": "# Notes, edited",
+    "fails": [],
+    "skipped": ["math:test", "web:unit", "web:integration", "pricing:test"],
+    "files": {}
+  }
+]

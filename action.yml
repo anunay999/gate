@@ -1,0 +1,47 @@
+name: gate
+description: Install gate, the CI decision engine, and optionally decide what this commit must run.
+branding:
+  icon: git-pull-request
+  color: orange
+inputs:
+  decide:
+    description: Run `gate decide --tier auto` after installing and expose its outputs.
+    default: "false"
+  config:
+    description: Path to the config, when it is not ci.config.json at the repo root.
+    default: ""
+outputs:
+  tier:
+    description: The tier the decision was made for (push, ready, main, release).
+    value: ${{ steps.decide.outputs.tier }}
+  record:
+    description: Path of the decision record.
+    value: .gate/decision.json
+runs:
+  using: composite
+  steps:
+    # The binary is built once per version of this action and runner image,
+    # then restored from the cache: a few seconds on every later run.
+    - name: Restore gate
+      id: cache
+      uses: actions/cache@v4
+      with:
+        path: ~/.gate/bin
+        key: gate-bin-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles(format('{0}/Cargo.lock', github.action_path), format('{0}/src/**', github.action_path)) }}
+    - name: Build gate
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        cargo build --release --locked --manifest-path "$GITHUB_ACTION_PATH/Cargo.toml"
+        mkdir -p ~/.gate/bin
+        cp "$GITHUB_ACTION_PATH/target/release/gate" ~/.gate/bin/gate
+    - name: Put gate on PATH
+      shell: bash
+      run: echo "$HOME/.gate/bin" >> "$GITHUB_PATH"
+    - name: Decide
+      id: decide
+      if: inputs.decide == 'true'
+      shell: bash
+      run: |
+        ~/.gate/bin/gate ${{ inputs.config != '' && format('--config {0}', inputs.config) || '' }} \
+          decide --tier auto --github --out .gate/decision.json

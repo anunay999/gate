@@ -1,0 +1,28 @@
+{
+  "schema": 1,
+  "mode": "enforce",
+  "globalInvalidators": ["bun.lock", "package.json", "ci.config.json"],
+  "rules": [{ "paths": ["*.md", "docs/**", "regressions.json", ".gitignore"], "run": ["none"], "why": "docs" }],
+  "edges": [{ "from": "web", "to": "pricing", "why": "web calls the pricing service over HTTP" }],
+  "checks": {
+    "math:test": { "project": "@example/math", "command": "node --test packages/math/index.test.mjs", "from": "push" },
+    "web:unit": { "project": "web", "command": "node --test apps/web/test/unit.test.mjs", "from": "push" },
+    "web:integration": {
+      "project": "web",
+      "kind": "mapped",
+      "command": "node --test ${GATE_FILES:-apps/web/test/cart.integration.test.mjs apps/web/test/search.integration.test.mjs}",
+      "entrypoints": ["apps/web/test/*.integration.test.mjs"],
+      "unaffectedBy": ["**/package.json"]
+    },
+    "pricing:test": {
+      "project": "pricing",
+      "kind": "mapped",
+      "command": "cd services/pricing && python3 -m unittest $(echo ${GATE_FILES:-tests/test_core.py tests/test_tax.py} | sed 's#services/pricing/##g')",
+      "entrypoints": ["services/pricing/tests/test_*.py"],
+      "from": "push"
+    }
+  },
+  "runners": { "small": { "label": "ubuntu-latest", "vcpu": 2, "usdPerMinute": 0.006 } },
+  "ranking": { "pushBudget": 1, "minScore": 40 },
+  "requiredChecks": [{ "name": "gate / required" }]
+}

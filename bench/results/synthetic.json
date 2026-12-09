@@ -1,0 +1,76 @@
+{
+  "rows": [
+    {
+      "metric": "misses",
+      "label": "Misses (pull requests and main)",
+      "unit": "count",
+      "value": 0.0,
+      "target": 0.0,
+      "op": "<=",
+      "pass": true,
+      "gap": 0.0,
+      "guardrail": true
+    },
+    {
+      "metric": "push_catch_failures",
+      "label": "Push tier catches failures",
+      "unit": "percent",
+      "value": 1.0,
+      "target": 0.95,
+      "op": ">=",
+      "pass": true,
+      "gap": 0.050000000000000044,
+      "guardrail": false
+    },
+    {
+      "metric": "push_catch_commits",
+      "label": "Push tier catches failing commits",
+      "unit": "percent",
+      "value": 1.0,
+      "target": 0.99,
+      "op": ">=",
+      "pass": true,
+      "gap": 0.010000000000000009,
+      "guardrail": false
+    },
+    {
+      "metric": "minutes_per_pull_change",
+      "label": "Runner minutes per merged pull request vs history",
+      "unit": "percent",
+      "value": -0.5386363636363637,
+      "target": -0.5,
+      "op": "<=",
+      "pass": true,
+      "gap": -0.03863636363636369,
+      "guardrail": false
+    },
+    {
+      "metric": "signal_seconds_p50",
+      "label": "Median time to first signal",
+      "unit": "seconds",
+      "value": 150.0,
+      "target": 180.0,
+      "op": "<",
+      "pass": true,
+      "gap": -30.0,
+      "guardrail": false
+    },
+    {
+      "metric": "decide_seconds_p95",
+      "label": "Decide latency p95",
+      "unit": "seconds",
+      "value": 0.039,
+      "target": 10.0,
+      "op": "<",
+      "pass": true,
+      "gap": -9.961,
+      "guardrail": false
+    }
+  ],
+  "guardrailFailed": false,
+  "decisions": 85,
+  "failures": 32,
+  "failingCommits": 10,
+  "mergedPulls": 30,
+  "missRateBound": 0.09375
+}

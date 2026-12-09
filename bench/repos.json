@@ -1,0 +1,40 @@
+{
+  "repos": [
+    {
+      "name": "astro",
+      "github": "withastro/astro",
+      "workflow": "ci.yml",
+      "runName": "CI",
+      "since": "2026-10-01",
+      "config": "init",
+      "notes": "pnpm workspace, per-package build and test scripts; CI tests by suite (Test (astro), Test (integrations), ...), so overrides map the astro suite to astro:test"
+    },
+    {
+      "name": "vite",
+      "github": "vitejs/vite",
+      "workflow": "ci.yml",
+      "runName": "CI",
+      "since": "2026-10-01",
+      "config": "init",
+      "notes": "pnpm workspace with 70+ playground packages; CI is one Build&Test job per OS and Node version, so savings show only on changes no check claims"
+    },
+    {
+      "name": "tanstack-query",
+      "github": "TanStack/query",
+      "workflow": "pr.yml",
+      "runName": "PR",
+      "since": "2026-10-01",
+      "config": "init",
+      "notes": "pnpm workspace; packages name their tests test:lib, test:types, test:eslint, which init does not know yet, so init derives build checks only"
+    },
+    {
+      "name": "sentry-javascript",
+      "github": "getsentry/sentry-javascript",
+      "workflow": "build.yml",
+      "runName": "CI: Build & Test",
+      "since": "2026-11-01",
+      "config": "init",
+      "notes": "package.json workspaces, default branch develop, per-package lint/test/build scripts; CI jobs are per runtime and suite"
+    }
+  ]
+}

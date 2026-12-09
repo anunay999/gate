@@ -1,0 +1,24 @@
+{
+  "101": { "total_count": 2, "jobs": [
+    { "id": 1001, "run_id": 101, "name": "lint", "head_sha": "1111111111111111111111111111111111111111", "status": "completed", "conclusion": "success",
+      "started_at": "2026-11-01T10:00:30Z", "completed_at": "2026-11-01T10:02:00Z", "labels": ["ubuntu-latest"], "run_attempt": 1, "runner_name": "GitHub Actions 1",
+      "steps": [{ "name": "Set up job", "status": "completed", "conclusion": "success", "number": 1, "started_at": "2026-11-01T10:00:30Z", "completed_at": "2026-11-01T10:00:35Z" },
+                { "name": "Run lint", "status": "completed", "conclusion": "success", "number": 2, "started_at": "2026-11-01T10:00:35Z", "completed_at": "2026-11-01T10:02:00Z" }] },
+    { "id": 1002, "run_id": 101, "name": "test (parser)", "head_sha": "1111111111111111111111111111111111111111", "status": "completed", "conclusion": "success",
+      "started_at": "2026-11-01T10:00:30Z", "completed_at": "2026-11-01T10:08:00Z", "labels": ["ubuntu-latest"], "run_attempt": 1, "runner_name": "GitHub Actions 2",
+      "steps": [{ "name": "Run tests", "status": "completed", "conclusion": "success", "number": 1, "started_at": "2026-11-01T10:00:30Z", "completed_at": "2026-11-01T10:08:00Z" }] }
+  ] },
+  "102": { "total_count": 2, "jobs": [
+    { "id": 1003, "run_id": 102, "name": "test (parser)", "head_sha": "2222222222222222222222222222222222222222", "status": "completed", "conclusion": "failure",
+      "started_at": "2026-11-02T09:01:00Z", "completed_at": "2026-11-02T09:05:00Z", "labels": ["ubuntu-latest"], "run_attempt": 1,
+      "steps": [{ "name": "Run tests", "status": "completed", "conclusion": "failure", "number": 1, "started_at": "2026-11-02T09:01:00Z", "completed_at": "2026-11-02T09:05:00Z" }] },
+    { "id": 1004, "run_id": 102, "name": "test (parser)", "head_sha": "2222222222222222222222222222222222222222", "status": "completed", "conclusion": "success",
+      "started_at": "2026-11-02T09:10:00Z", "completed_at": "2026-11-02T09:14:00Z", "labels": ["ubuntu-latest"], "run_attempt": 2,
+      "steps": [{ "name": "Run tests", "status": "completed", "conclusion": "success", "number": 1, "started_at": "2026-11-02T09:10:00Z", "completed_at": "2026-11-02T09:14:00Z" }] }
+  ] },
+  "103": { "total_count": 1, "jobs": [
+    { "id": 1005, "run_id": 103, "name": "lint", "head_sha": "3333333333333333333333333333333333333333", "status": "completed", "conclusion": "failure",
+      "started_at": "2026-11-02T12:00:20Z", "completed_at": "2026-11-02T12:03:00Z", "labels": ["ubuntu-latest"], "run_attempt": 1,
+      "steps": [{ "name": "Run lint", "status": "completed", "conclusion": "failure", "number": 1, "started_at": "2026-11-02T12:00:20Z", "completed_at": "2026-11-02T12:03:00Z" }] }
+  ] }
+}
