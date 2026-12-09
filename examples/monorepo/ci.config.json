@@ -12,6 +12,7 @@
       "kind": "mapped",
       "command": "node --test ${GATE_FILES:-apps/web/test/cart.integration.test.mjs apps/web/test/search.integration.test.mjs}",
       "entrypoints": ["apps/web/test/*.integration.test.mjs"],
+      "reads": { "apps/web/src/cart.mjs": ["apps/web/test/fixtures/**"] },
       "unaffectedBy": ["**/package.json"]
     },
     "pricing:test": {

@@ -93,6 +93,12 @@ pub struct Check {
     /// Mapped checks: files with a computed import (a glob) -> the files they may load.
     #[serde(default)]
     pub dynamic_imports: BTreeMap<String, Vec<String>>,
+    /// Mapped checks: files that read files or list directories at run time (a
+    /// glob) -> the files they may read. An empty list declares that nothing
+    /// they read can change a result. A reader with no entry makes every test
+    /// that reaches it run whenever the check's project changes.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub reads: BTreeMap<String, Vec<String>>,
     /// Services the job needs (postgres, redis, browser).
     #[serde(default)]
     pub needs: Vec<String>,
@@ -189,6 +195,10 @@ pub struct Ranking {
     /// Estimated runner minutes the pulled-forward checks may bill in all. Unset: no limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub push_minutes: Option<u64>,
+    /// With a schema-2 model: billed minutes a failure found only at the ready
+    /// tier costs. Unset: the model's value, derived from history by `gate train`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub late_cost_minutes: Option<u64>,
 }
 fn default_min_score() -> u32 {
     50
@@ -264,6 +274,10 @@ pub struct Config {
     /// Not part of the config text; its file hash is part of the policy hash.
     #[serde(skip)]
     pub model: Option<std::sync::Arc<crate::predict::Model>>,
+    /// The results gate has seen (`.gate/risk.json`), which a schema-2 model
+    /// reads through the evidence a decision records. Not part of the policy.
+    #[serde(skip)]
+    pub risk: Option<std::sync::Arc<crate::risk::RiskState>>,
 }
 
 fn default_branch() -> String {
