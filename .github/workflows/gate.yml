@@ -23,7 +23,7 @@ env:
 jobs:
   # Decides what this commit must run, and writes the decision record.
   plan:
-    name: gate / plan
+    name: plan
     runs-on: ubuntu-latest
     outputs:
       tier: ${{ steps.decide.outputs.tier }}
@@ -34,7 +34,7 @@ jobs:
           ref: ${{ env.GATE_HEAD }}
           fetch-depth: 0
       - name: Install gate
-        uses: anunay999/gate@main
+        run: cargo build --release --locked && echo "$PWD/target/release" >> "$GITHUB_PATH"
       - name: Fail when this workflow drifted from ci.config.json
         run: gate generate --check
       - name: Restore the ledger
@@ -66,7 +66,7 @@ jobs:
         with:
           ref: ${{ env.GATE_HEAD }}
       - name: Install gate
-        uses: anunay999/gate@main
+        run: cargo build --release --locked && echo "$PWD/target/release" >> "$GITHUB_PATH"
       - uses: actions/download-artifact@v4
         with:
           name: gate-decision
@@ -87,7 +87,7 @@ jobs:
   # a name and a skipped workflow can never leave one pending. One job instead
   # of one per name: each job bills at least a full unit, on every push.
   gate:
-    name: gate / verify
+    name: verify
     needs: [plan, run-plain]
     if: always()
     runs-on: ubuntu-latest
@@ -99,7 +99,7 @@ jobs:
         with:
           ref: ${{ env.GATE_HEAD }}
       - name: Install gate
-        uses: anunay999/gate@main
+        run: cargo build --release --locked && echo "$PWD/target/release" >> "$GITHUB_PATH"
       - uses: actions/download-artifact@v4
         with:
           path: .gate/artifacts

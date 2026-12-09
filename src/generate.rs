@@ -99,7 +99,7 @@ env:
 jobs:
   # Decides what this commit must run, and writes the decision record.
   plan:
-    name: gate / plan
+    name: plan
     runs-on: {small}
     outputs:
       tier: ${{{{ steps.decide.outputs.tier }}}}
@@ -204,7 +204,7 @@ jobs:
   # a name and a skipped workflow can never leave one pending. One job instead
   # of one per name: each job bills at least a full unit, on every push.
   gate:
-    name: gate / verify
+    name: verify
     needs: [{needs}]
     if: always()
     runs-on: {small}
