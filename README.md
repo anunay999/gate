@@ -1,28 +1,31 @@
 <div align="center">
 
-# gate
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+  <img alt="gate" src="assets/logo-light.svg" width="360">
+</picture>
 
-### Run only the CI your diff needs. Prove it never missed a failure.
+### Half the CI. Zero missed failures.
+
+**gate reads your diff and runs only the checks it can break.**<br>
+**54% fewer runner minutes · 0 missed failures · decided in 39 ms**<sup>*</sup>
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/anunay999/gate/main/install.sh | sh
+```
 
 [![CI](https://github.com/anunay999/gate/actions/workflows/ci.yml/badge.svg)](https://github.com/anunay999/gate/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 ![Rust](https://img.shields.io/badge/built_with-Rust-orange.svg)
 ![GitHub Actions](https://img.shields.io/badge/runs_on-GitHub_Actions-2088FF.svg)
 
-**One Rust binary. Reads a diff, decides which checks must run, explains every skip,<br>
-and replays your real CI history to show what it would have missed: zero.**
-
-[Quickstart](#-try-it-in-a-few-minutes) · [How it works](#-how-it-decides) · [Prove it](#-prove-it-on-your-own-history) · [For agents](#-built-for-coding-agents) · [Compare](#-how-it-compares)
+[Quickstart](#-try-it-in-60-seconds) · [How it works](#-how-it-decides) · [Prove it](#-prove-it-on-your-own-history) · [For agents](#-built-for-coding-agents) · [Why gate](#why-not-the-tools-you-already-have)
 
 </div>
 
-```console
-$ gate decide --tier ready --base main --head WORKTREE
-gate: tier ready · 1 changed files · 2 run, 2 skipped · ~2 runner min, ~60s wall, ~$0.01
-  run   pricing:test     TEST_IMPORTS_CHANGED_FILE: services/pricing/pricing/tax.py [1 of 2 test files]
-  run   web:unit         DECLARED_EDGE (web -> pricing: web calls the pricing service over HTTP): services/pricing/pricing/tax.py
-  skip  2 × NOT_AFFECTED
-```
+<p align="center">
+  <img alt="gate decide: one Python file changed, so 2 of 4 checks run, each with the reason, and 2 are skipped" src="assets/demo-decide.png" width="820">
+</p>
 
 ## Why
 
@@ -42,7 +45,7 @@ cannot prove still runs.**
 | **100%** | of failures caught at the push stage |
 | **39 ms** | p95 time to decide |
 
-<sub>Synthetic benchmark: 8 packages, 30 pull requests, known ground truth. It runs in `cargo test`. Public-repo rows come from <a href="docs/BENCH.md">the bench harness</a>.</sub>
+<sub>* Synthetic benchmark: 8 packages, 30 pull requests, known ground truth. It runs in `cargo test`. Public-repo rows come from <a href="docs/BENCH.md">the bench harness</a>.</sub>
 
 ## ✨ What makes it different
 
@@ -62,12 +65,12 @@ cannot prove still runs.**
 - ⚡ **Fast and local.** No daemon, no service, no account. Reads git objects
   directly, so a historical commit needs no checkout or install.
 
-## 🚀 Try it in a few minutes
+## 🚀 Try it in 60 seconds
 
-Needs Rust, git, Node and Python 3. The first `cargo install` takes about two minutes to compile.
+The demo needs git, Node and Python 3 (the example's tests use `node --test` and `unittest`).
 
 ```bash
-cargo install --git https://github.com/anunay999/gate
+curl -fsSL https://raw.githubusercontent.com/anunay999/gate/main/install.sh | sh
 git clone https://github.com/anunay999/gate
 cp -r gate/examples/monorepo /tmp/demo && cd /tmp/demo
 git init -q -b main && git add -A && git commit -qm baseline
@@ -83,23 +86,38 @@ gate check --changed --base main                       # run exactly that, local
 test file that imports `tax.py`:
 
 ```console
-gate: pricing:test · cd services/pricing && python3 -m unittest ...
-gate: FAIL pricing:test · rerun: cd services/pricing && python3 -m unittest ... · why it ran: gate decide --explain pricing:test
-gate: web:unit · node --test apps/web/test/unit.test.mjs
-gate: 1 of 2 checks failed: pricing:test
+  ▶ pricing:test  cd services/pricing && python3 -m unittest ...
+  ✗ pricing:test  failed after 0.0s
+      rerun  cd services/pricing && python3 -m unittest ...
+      why    gate decide --explain pricing:test
+
+  ▶ web:unit  node --test apps/web/test/unit.test.mjs
+  ✓ web:unit  passed in 0.1s
+
+  ✗ 1 of 2 checks failed: pricing:test
 ```
 
-Other changes in the same example (real output):
+Colors show at a terminal; piped output and `NO_COLOR=1` print plain text, and
+`--json` gives agents the full record.
+
+Other changes in the same example:
 
 | Change | Decision |
 | --- | --- |
-| `docs/notes.md` | `skip 4 × NOT_AFFECTED` (a `none` rule claims docs) |
+| `docs/notes.md` | nothing to run: 4 × `NOT_AFFECTED` (a `none` rule claims docs) |
 | `apps/web/src/banner.mjs` (no test imports it) | `web:unit` runs, `web:integration` skipped |
 | `apps/web/test/fixtures/catalog.json` | `web:integration` runs whole: `UNMAPPED_FILE_IN_SCOPE` |
 | `Makefile` (no project owns it) | all 4 run: `UNCLAIMED_FILE: Makefile` |
-| Same content again after a passing `gate check` | `skip 3 × LEDGER_HIT` |
+| Same content again after a passing `gate check` | 3 × `LEDGER_HIT`: already passed with this exact content |
 
 ## 📦 Use it in your repo
+
+gate runs its own CI: see [`ci.config.json`](ci.config.json) and the
+[generated workflow](.github/workflows/gate.yml). A docs-only pull request here runs nothing.
+
+Prebuilt binaries for macOS and Linux (x86_64, arm64). The script installs to
+`~/.local/bin`; set `GATE_INSTALL_DIR` or `GATE_VERSION` to change that. Other
+platforms: `cargo install --git https://github.com/anunay999/gate`.
 
 ```bash
 gate init      # writes ci.config.json (every check in shadow) and .github/workflows/gate.yml
@@ -220,17 +238,51 @@ STRUCTURE math:test
           fix: It is fast enough to give its answer earlier. Set `from` to "local" (config change: needs review)
 ```
 
-## ⚖️ How it compares
+## Why not the tools you already have?
 
-gate composes with these: a check's `command` can be `turbo run`, `nx run` or `bazel test`.
+Every existing approach makes you pick two of three: **cheap to adopt**,
+**precise**, **safe to trust**. gate is built to give you all three.
 
-| Tool | Better than gate at | Where gate differs |
-| --- | --- | --- |
-| `paths:` filters | Zero setup | No transitive dependencies, no test-file level, and the pending-required-check trap |
-| Nx / Turborepo affected | Task orchestration, remote caching, plugins for many languages | Goes below project level to test files, explains every skip, replays history |
-| Bazel, Pants, Buck | Hermetic, exact dependency graphs and remote execution. If you have one, it is more precise | For repos that will not adopt a build system; reads existing manifests and imports |
-| Merge queues | Ordering and batching merges | gate decides what runs; its ready stage triggers on `merge_group` |
-| ML predictive test selection | Skipping more on very large suites | No model in the safety path: rules decide, statistics only once a rule has earned trust |
+**Path filters are cheap but blind.** They match file globs, so a change to a
+shared library doesn't trigger the services that import it. They also break
+required checks: a skipped workflow leaves the check "pending" forever.
+→ gate follows imports across packages, plus the cross-language edges you
+declare, and its required check always reports.
+
+**Affected-project graphs stop at the project.** Touch one file in a package and
+every test in that package runs, plus every package that depends on it.
+→ gate goes one level deeper, down to *the test files that import the changed
+file*. In the demo, one changed line runs 1 of 2 test files, not the whole suite.
+
+**Hermetic build systems are precise but expensive.** They know the exact
+dependency graph because you rewrote your build to declare it. Most teams never
+finish that migration. If you have one, use it: it is more precise than gate.
+→ gate reads what you already have (`package.json`, `pyproject.toml`, import
+statements) and needs no build rewrite. `gate init` gets you running in minutes.
+
+**ML test selection is precise but unauditable.** It skips on a probability. When
+it misses a break, nobody can say why, and nobody can prove it won't happen again.
+→ gate never skips on a guess. Every skip has a fixed reason code you can read,
+and every decision replays byte for byte.
+
+### What only gate does
+
+- 🔬 **Proves itself before it skips anything.** It replays your real CI history
+  and counts every failure it would have missed, with a statistical bound per
+  check. Other tools ask for your trust; gate lets you measure the risk first.
+- 🧪 **Trust is earned per check.** New checks run in shadow mode. A check is
+  allowed to skip only after real failures with zero misses, and loses that the
+  first time it misses.
+- 🛡️ **Unknown means run.** A file no rule claims or an import it can't resolve
+  widens the decision, never narrows it.
+- ♻️ **Same content never runs twice.** A rebase, rerun or release PR with
+  identical content reuses the earlier pass, with no cache server to run.
+- 🤖 **Agents can use it but can't loosen it.** Anything that lets a check skip
+  is a config change behind code review. An agent can propose it; only a human
+  can approve it.
+
+gate works alongside your build tool. A check's `command` can be any script,
+task runner or build-system target.
 
 ## 📊 Benchmarks
 

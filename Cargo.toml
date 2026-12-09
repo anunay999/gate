@@ -2,7 +2,7 @@
 name = "gate"
 version = "0.1.0"
 edition = "2021"
-description = "Run only the CI your diff needs, and prove it: test selection with reason codes and replayable decisions."
+description = "Half the CI, zero missed failures: runs only the checks your diff can break, and proves it on your CI history."
 license = "Apache-2.0"
 
 [[bin]]

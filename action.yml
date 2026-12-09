@@ -1,5 +1,5 @@
-name: gate
-description: Install gate, the CI decision engine, and optionally decide what this commit must run.
+name: gate CI
+description: Half the CI, zero missed failures. Run only the checks your diff can break, with a reason for every skip.
 branding:
   icon: git-pull-request
   color: orange
