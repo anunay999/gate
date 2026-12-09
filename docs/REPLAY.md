@@ -36,6 +36,21 @@ In hand-written CI, job names are free text. Name them once per check:
 "ciInfraSteps": ["Install dependencies", "Set up *"]
 ```
 
+For test-file evidence, fetch the logs of the jobs of mapped checks:
+
+```bash
+gate fetch --github-repo <owner>/<repo> --since 2026-01-01 --out .gate/history \
+  --logs-for 'Web: Jest*' --logs-sample 20 --logs-only
+```
+
+It reads each job's log (`GET /repos/{owner}/{repo}/actions/jobs/{id}/logs`)
+and writes one row per test file to `tests.jsonl`: seconds and outcome, from
+Jest, Vitest, bun test or JUnit output, plus the job's test-step wall time.
+Every failed job is read, and every job of one run in `--logs-sample`. It is
+resumable and waits out rate limits. A log GitHub no longer keeps (404, 410)
+is recorded as expired and counted. Jest prints no per-file time, so a file
+gets the time since the previous result line.
+
 `ciIgnoreJobs` are aggregate jobs with no result of their own. A failure whose
 first failed step is in `ciInfraSteps` says nothing about the change and is
 left out. Jobs of the generated `gate.yml` are named after their check and
@@ -73,8 +88,13 @@ has proven almost nothing however clean it looks.
 ### What the replay cannot tell you
 
 - CI jobs report per job, not per test file. When the decision narrows a suite
-  to some test files, the replay checks that the suite was selected, not that
-  the failing test was among the files. Shadow mode measures that.
+  to some test files, the miss count checks that the suite was selected. With
+  `tests.jsonl`, the **With slices** lines and the Slices table go further: a
+  failure counts as caught only if a failing file is inside the slice, and a
+  slice is billed as the jobs' setup plus the selected files' share of their
+  test time, rounded to the billing unit and never more than the full jobs.
+  Runs without rows use the check's median file times and are marked
+  estimated. The other numbers are computed as without slices.
 - Runs that were cancelled have no job results and are left out.
 - A check that CI's own path filters skipped has no outcome. The replay counts
   the minutes the decision would add for it, and nothing else.
@@ -103,17 +123,39 @@ against the check that would have skipped it.
 
 ```bash
 gate replay --history .gate/history --export-rows rows.jsonl --out replay.md   # once
-gate train --rows rows.jsonl --report model-eval.md                            # seconds; writes .gate/model.json
+gate train --rows rows.jsonl --report model-eval.md --ablations                # seconds; writes .gate/model.json and .gate/risk.json
 ```
 
-`gate train` trains on the first 60% of commits by time and reports on the rest
-against the formula: deferred failures caught at push for each budget of extra
-minutes per commit, AUC, calibration, feature importance and how well it tells
-flaky failures from real ones. Read that table before committing the model, and
-set `ranking.minScore` as a probability in percent. `--eval-only` reports
-without writing the model. A replay with `--sample` keeps every failing commit
-but only some passing ones, which biases both the rates the features are built
+`gate train` fits the evidence ranker (model schema 2; `--schema 1` fits the
+older failure ranker) on a rolling window before the first 60% of commits,
+calibrates it on the window's last fifth and reports on the rest: the share of
+pull request failures caught at push for each budget of extra billed minutes
+per push, the same for the expected-cost rule at several late costs, the total
+cost per push, AUC, calibration, feature importance and, with `--ablations`,
+what each label, window and feature group is worth. `--eval-only` reports
+without writing anything. A replay with `--sample` keeps every failing commit
+but only some passing ones, which biases both the counts the features are built
 from and the labels: export rows from a full replay.
+
+The model stores the late cost it derived from history (`lateCostMinutes`):
+the full decision's minutes plus one more push decision's. Set
+`ranking.lateCostMinutes` to trade minutes for catches at push; the report's
+rule table shows what each value buys.
+
+To measure the model on commits it never saw, write the evaluated model and
+replay with its held-out period marked:
+
+```bash
+gate train --rows rows.jsonl --measured-model --out /tmp/m/model.json
+gate --model /tmp/m/model.json replay --history .gate/history --holdout-from <first held-out commit> --out replay-model.md
+gate score replay-model.json --compare replay.json
+```
+
+The report adds a section for the commits from `--holdout-from` on. With a late
+cost (from the model, or `lateCostMinutes` in a targets file), `gate score`
+adds one row to minimize: runner minutes plus late-discovery minutes per merged
+pull request, where every failing push the push tier did not catch costs the
+late cost.
 
 ## The example monorepo
 
@@ -121,3 +163,16 @@ from and the labels: export rows from a full replay.
 `cargo test --release` applies each one as a commit, checks the decision, then
 really runs the commands: every selected check must catch the break and every
 skipped check must pass.
+
+## Shard advice
+
+```bash
+gate shard advise --history .gate/history --check web:unit --target 180
+```
+
+For each shard count: the p50 and p90 wall time over the check's observed
+runs, and the runner minutes it costs. Units are the test files in
+`tests.jsonl` when the check has rows, else the job steps that run a part of
+its command. Every shard pays the rest of the job again, units are dealt
+longest first, and no shard ends before its longest unit, so this is the best
+any split can do. When no count reaches the target it prints that floor.

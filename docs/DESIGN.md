@@ -67,7 +67,7 @@ write; v0 dedupes through the ledger only.
 | Tier | Trigger | Runs | Where |
 | --- | --- | --- | --- |
 | `local` | pre-push hook, `gate check --changed --tier local` | Checks with `"from": "local"` that the change affects | Developer or agent machine |
-| `push` | Every push to a draft pull request | Affected checks with `from` ≤ push, plus up to `ranking.pushBudget` deferred heavy checks | CI |
+| `push` | Every push to a draft pull request | Affected checks with `from` ≤ push, plus deferred heavy checks the ranking pulls forward (up to `ranking.pushBudget`, or by the expected-cost rule with a schema-2 model) | CI |
 | `ready` | PR leaves draft, gets the ready label, or a `merge_group` event | The full required set on the head SHA | CI |
 | `main` | Push to the default branch | The full required set of the merge commit against its first parent | CI |
 | `release` | PR into a release branch | Only checks whose input hash has no pass in the ledger | CI |
@@ -93,7 +93,8 @@ the record.
 | 4 | `DATABASE_CHANGED` | Schema or migrations of a database the check uses changed |
 | 5 | `DECLARED_INPUT_CHANGED` | A declared non-code input changed |
 | 6 | `ALWAYS` | The check is `kind: always` |
-| 7 | `TEST_FILE_CHANGED`, `TEST_IMPORTS_CHANGED_FILE` | Mapped checks: a test file, or a file its tests import, changed |
+| 7 | `TEST_FILE_CHANGED`, `TEST_IMPORTS_CHANGED_FILE`, `TEST_READS_CHANGED_FILE` | Mapped checks: a test file, a file its tests import, or a file its tests read at run time (declared in `reads`), changed |
+| 7 | `UNDECLARED_FILE_READ` | Mapped checks: a test reaches a file that reads files no `reads` entry names, so that test file runs on every change to the project |
 | 7 | `UNMAPPED_FILE_IN_SCOPE` | Mapped checks: a non-code file changed where the tests' code lives |
 | 7 | `MAP_FALLBACK` | Mapped checks: the map is incomplete, so the check is treated as a project check |
 | 8 | `PROJECT_CHANGED`, `DEPENDENCY_CHANGED`, `DECLARED_EDGE` | Project checks: the project, a project it depends on, or the target of a declared cross-language edge changed |
@@ -127,7 +128,14 @@ every test entrypoint.
   project root, `src/` and declared roots. Every `conftest.py` above a test
   file and every package `__init__.py` on the way down is included.
 - Setup files a runner loads without an import (`jest.config.*`,
-  `vitest.setup.*`, `*global-setup*`, preload files) are implicit entrypoints.
+  `vitest.setup.*`, `*global-setup*`, preload files, Jest `__mocks__`) are
+  implicit entrypoints.
+- **Run-time reads.** A file that imports `fs`, a glob library or
+  `child_process`, or calls `import.meta.glob`, `Bun.file`, `process.cwd()` or
+  `require` with a variable, reads files no import names. The check's `reads`
+  maps such a file (a glob) to the globs it reads: a change there selects the
+  tests that reach the reader (`TEST_READS_CHANGED_FILE`), and it is part of
+  their hash. An empty list says it reads nothing in the repository.
 
 The map may be imprecise in one direction only. These all widen the decision:
 
@@ -135,6 +143,7 @@ The map may be imprecise in one direction only. These all widen the decision:
 | --- | --- |
 | A relative or aliased import does not resolve | `UNRESOLVED_IMPORT` fallback: the check becomes a project check |
 | An import with a computed path, not declared in `dynamicImports` | `DYNAMIC_IMPORT` fallback: same |
+| A reached file reads files at run time, not declared in `reads` | Only the test files reaching it run on every change to the project (`UNDECLARED_FILE_READ`, fallback `UNDECLARED_READ`); the rest of the map stays precise. `gate diagnose` names the file and the entry to add |
 | An import of a build output (`generated`) | Depends on the whole project that owns the path |
 | A non-code file changes where the tests' code lives | The whole suite runs (`UNMAPPED_FILE_IN_SCOPE`) |
 | No entrypoint matches | `NO_ENTRYPOINTS` fallback |
@@ -142,8 +151,9 @@ The map may be imprecise in one direction only. These all widen the decision:
 Every fallback is listed in the record's `fallbacks`.
 
 **Test-file selection.** When the only reason is an import reach, the run item
-carries `files`: the test files whose imports reach a changed file. The check's
-command receives them in `GATE_FILES`. Any other reason runs the whole suite.
+carries `files`: the test files whose imports reach a changed file, and
+`fileReasons`: each selected file's own code. The check's command receives them
+in `GATE_FILES`. Any other reason runs the whole suite.
 
 ### Content hashes and the ledger
 
@@ -182,70 +192,131 @@ score with a learned probability; see [Prediction](#prediction).
 
 ## Prediction
 
-Two advisory models, both in one committed file, `.gate/model.json`:
+Advisory models, all in one committed file, `.gate/model.json`:
 
 | Model | Predicts | Used by |
 | --- | --- | --- |
-| Failure ranker | P(this check fails on this diff) | The push-tier ranking: the score becomes the probability in percent |
+| Evidence ranker (model schema 2, the default) | P(this check fails on this commit), calibrated, from evidence gate has seen | The push tier's expected-cost rule |
+| Failure ranker (schema 1) | P(this check fails on this diff) | The push-tier budget: the score becomes the probability in percent |
 | Flaky predictor | P(a failure of this check is flaky) | `flaky` on each run item of a record; `gate diagnose` findings |
 
-**Advisory only.** Neither can remove work. The ranker's output goes through the
-same code path as the formula, which only moves items from "deferred" to "run";
-the required set, the ready and main tiers and every skip reason are computed
-before it and do not read it. The flaky predictor never retries anything: it
-words a finding ("retry once" at 50% or more, otherwise "investigate").
+**Advisory only.** No model can remove work. The ranker's output goes through
+the same code path as the formula, which only moves items from "deferred" to
+"run"; the required set, the ready and main tiers and every skip reason are
+computed before it and do not read it. The flaky predictor never retries
+anything: it words a finding ("retry once" at 50% or more, otherwise
+"investigate").
 
-**Features** of the ranker, each computable when `decide` runs:
+### What the evidence ranker predicts
 
-| Feature | From |
+By default, a non-flaky failure of the check on this commit. `--transition-label`
+trains on transitions instead: failures the commit caused, where the check's
+latest main result was not a failure and those exact inputs had not failed
+before, which is the event pulling a check forward saves a cycle on. On a
+held-out period the failure label ranked transitions better than the
+transition label did (the transitions are most of the failures, and the
+failure label has more positives to learn from), so it is the default; the
+report gives AUC on both.
+
+### Evidence: what gate itself has seen
+
+The evidence ranker reads counts of recent results, kept by `risk::RiskState`
+and recorded in each decision as `inputs.evidence`:
+
+| Feature group | From |
 | --- | --- |
-| `checkRate`, `checkDecayed`, `checkFlakyRate` | The check's non-flaky failure rate (smoothed), the same with older runs decayed, and its flaky rate, frozen in the model |
-| `recentFail` | The recent failure rate the decision records in `inputs.history` |
-| `pathRateMax`, `pathRateMean` | The check's smoothed failure rate when each changed path key (first two directories) changed, frozen in the model |
-| `proximity` | Own code 1.0, database 0.8, dependency or rule 0.5, global 0.2: the coarse graph distance |
-| `reason` | The Layer 1 reason code that required the check |
-| `logFiles`, `pathKeys`, `testShare` | Change size, spread and share of test files |
-| `hoursSinceFail`, `prevPullFailed` | Dynamic: need a clock or the pull request's earlier results, which `decide` does not have. `gate train --dynamic` reports what they would add and writes no model |
+| Windowed counts per check | Pull request failures and transitions in the last 1, 3, 7 and 21 days, runs, smoothed all-time and decayed rates, hours since the last transition |
+| Main state | Main failures per window; whether the latest main result was a failure |
+| Per path key | Transitions, failures and runs of the check when each changed path key (first two directories) changed, and the most transitions under one changed top-level directory |
+| Same pull request | The check's latest result at an earlier push of this pull request, the same when the inputs were identical, earlier pushes, whether an earlier push failed anything |
+| Change metadata | Changed files and lines, path keys, share of test, doc and config files |
+| Author and message | Transition rate of the author bucket (a hash into 256 buckets) and of the most telling subject-token bucket (a hash into 4096) |
+| Layer 1 and cost | Proximity, reason code, the recorded recent failure rate, billed minutes |
+| History frozen in the model | The schema-1 tables: the check's failure rate and decayed rate, and its path-key rates, over every CI result the model was trained on |
 
-The flaky predictor is a smoothed Bayesian rate per "touch" (the diff does not
-reach the check's inputs, reaches them only through a fail-open reason, or
-reaches them directly) over all checks, then per check and touch, shrunk toward
-its touch's rate. How a diff relates to a check said more about whether its
-failure was flaky than which check it was. `gate train` also fits trees over the
-same evidence and reports both, so the simpler estimator stays only while it is
-at least as good.
+**Only what a decision ran.** The state learns a result only if a gate decision
+would have produced it: on an early push, the checks the push decision ran; on
+the last push (the ready tier) and on main, the checks the full decision ran. A
+result becomes visible when the check would have finished (its start plus its
+estimated duration). So "the previous push failed this check" is known only if
+the push tier ran the check there, which is what a deployed gate knows; a check
+nobody ran stays unknown. The history tables frozen in the model are the one
+exception: they come from the CI history the model is trained on, from before
+gate decided anything, and never update.
 
-**Training.** `gate replay --export-rows rows.jsonl` writes one row per
-(commit, check) once; everything after that runs from the file in seconds.
-`gate train --rows rows.jsonl` walks commits in time order and computes each
-row's features only from earlier commits. Labels may look forward (a failure
-whose exact inputs passed anywhere is flaky); features never do. The learner is
-gradient-boosted trees written in this crate: logistic loss, depth-3 trees,
-quantile-binned splits with a learned direction for missing values, a fixed seed
-for row subsampling, and the tree count chosen by log loss on the last fifth of
-the training period.
+The clock is the commit's time (`git log -1 --format=%ct`), not the wall clock,
+so the same commit reads the same evidence. Live, `gate decide` reads the state
+from `.gate/risk.json` beside the model, which `gate train` writes; without it
+the counts are zero. The state is as fresh as the last `gate train`, and
+`gate decide` does not yet gather the pull request's earlier results, so live
+the same-pull-request features are missing; `gate replay` keeps the state
+current commit by commit and has them. Pull requests are kept by a hash of their id and authors by
+bucket, so neither file names a person or a branch.
 
-**Evaluation** is a strict time split: train on the first 60% of commits, report
-on the rest against the formula on the same commits. The report gives, for a
-budget of extra push-tier minutes per commit, the deferred failures pulled
-forward and the share of all pull request failures caught at push; AUC and
-PR-AUC; calibration; feature importance (share of split gain); and the flaky
-estimators' log loss, AUC and accuracy. The shipped model is then refit on every
-commit with the chosen tree count.
+### The expected-cost rule
 
-**Determinism.** The model is data, not code: trees, thresholds and frozen
-tables. Its sha256 joins the policy hash and is written to `record.model`, so
-`gate decide --replay` refuses a record decided under another model and
-reproduces one decided under the same model byte for byte. Scoring adds leaf
-values and takes a sigmoid built from additions and multiplications only, and
-the record holds the score rounded to whole percent, so no libm difference can
+With a schema-2 model, the push tier pulls a deferred check forward when
+
+```
+P(it fails) x late cost > billed minutes of running it now
+```
+
+The late cost is what a failure found only at the ready tier costs: the full
+(ready) decision's billed minutes plus one more push decision's, averaged over
+the training history by `gate train` and stored in the model as
+`lateCostMinutes`. `ranking.lateCostMinutes` overrides it: it is the one knob,
+and raising it buys catches at push for runner minutes. `ranking.pushMinutes`
+stays a hard cap on what the pulled checks bill together; `pushBudget` and
+`minScore` belong to the budget rule that the formula and schema-1 models use.
+The rule needs calibrated probabilities, so the trees' output goes through an
+isotonic calibration fit on the last fifth of the training window. The score is
+compared in thousandths, through integers, and the record holds it to three
+decimals.
+
+### Training
+
+`gate replay --export-rows rows.jsonl` writes one row per (commit, check) once;
+everything after that runs from the file in seconds. `gate train` walks commits
+in time order through the same `RiskState` the replay keeps, so every row's
+evidence is what a decision would have read then. Labels may look forward (a
+failure whose exact inputs passed anywhere is flaky); features never do.
+
+The learner is gradient-boosted trees written in this crate: logistic loss,
+depth-3 trees, quantile-binned splits with a learned direction for missing
+values, a fixed seed for row subsampling, the tree count chosen by log loss on
+the last fifth of the training window. The evidence ranker trains on the
+deferred candidates of a rolling window (21 days by default; `--window-days`),
+optionally with negatives downsampled (`--neg-rate`, weighted back up).
+
+**Evaluation** is a strict time split: the window before the first 60% of
+commits trains, its last fifth calibrates, the rest is held out and the history
+tables are frozen where the held-out period starts. The report gives, for
+budgets of extra billed minutes per push ordered by score per minute and for
+the expected-cost rule at several late costs, the share of pull request
+failures caught at push and the total cost per push (extra minutes plus the
+late cost of every failing push caught only at ready), for the formula, the
+schema-1 model, the evidence ranker and an oracle; AUC and PR-AUC on failures
+and on transitions; calibration by decile; feature importance (share of split
+gain); and with `--ablations`, the same numbers with the other label, other
+windows, downsampling, each feature group left out or alone, and counts built
+from every CI result (which a deployed gate cannot know). The shipped model is
+the same recipe on the latest window; `--measured-model` writes the evaluated
+one instead, so `gate replay --holdout-from <first held-out commit>` can
+measure it on a period it never saw.
+
+**Determinism.** The model is data, not code: trees, thresholds, calibration
+steps and frozen tables. Its sha256 joins the policy hash and is written to
+`record.model`, so `gate decide --replay` refuses a record decided under
+another model and reproduces one decided under the same model byte for byte;
+the evidence it read is in the record, so the state is not needed to replay
+it. Scoring adds leaf values and takes a sigmoid built from additions and
+multiplications only, and the evidence is integers, so no libm difference can
 change a record. Retraining is deterministic too: the same rows and seed give
 the same file.
 
 **Turning it off.** Delete `.gate/model.json`. A file that does not load is
-reported and ignored, so the engine falls back to the formula (fail-open). With
-a model, `ranking.minScore` is a probability in percent: check the report's
-budget table before reusing a threshold set for the formula.
+reported and ignored, so the engine falls back to the formula (fail-open), and
+records and policy hashes are exactly what they were without a model.
 
 ## The decision record
 
@@ -281,7 +352,8 @@ budget table before reusing a threshold set for the formula.
 
 - `policy` is the sha256 of the engine version and the canonical config.
 - `inputs.lookups` and `inputs.history` are the only non-content inputs, and
-  only the entries the decision used.
+  only the entries the decision used. With a schema-2 model, `inputs.evidence`
+  holds the counts it read (see [Prediction](#prediction)).
 - `score` appears only on ranked items. Required items have a reason, never a
   probability.
 - `gate decide --replay <record>` refuses a config whose policy hash differs,
@@ -305,7 +377,7 @@ and the JSON is what gets hashed.
 | `generated` | Build outputs that are not committed |
 | `checks` | See below |
 | `runners` | Name → `{label, vcpu, usdPerMinute, billingUnitSeconds}`: the price table |
-| `ranking` | `{pushBudget, minScore, pushMinutes}` |
+| `ranking` | `{pushBudget, minScore, pushMinutes, lateCostMinutes}`; `lateCostMinutes` only with a schema-2 model |
 | `requiredChecks` | `{name, checks}`: one commit status the gate job posts per required check name |
 | `readyLabel` | Label that moves a pull request to the ready tier |
 | `setup`, `services`, `install` | Shell setup lines, service containers by need, and how CI gets the binary |
@@ -317,7 +389,7 @@ Per check:
 | --- | --- |
 | `project`, `kind` | Owning project; `project` (default), `mapped` or `always` |
 | `command` | What runs. Receives `GATE_FILES`, `GATE_SHARD`, `GATE_SHARDS` |
-| `entrypoints`, `inputs`, `unaffectedBy`, `alsoProjects`, `dynamicImports` | Mapped checks: test globs, non-code inputs, files proven irrelevant, extra projects loaded from source, declared targets of computed imports |
+| `entrypoints`, `inputs`, `unaffectedBy`, `alsoProjects`, `dynamicImports`, `reads` | Mapped checks: test globs, non-code inputs, files proven irrelevant, extra projects loaded from source, declared targets of computed imports, and what a file reads at run time (`{ "<file glob>": ["<glob>", …] }`) |
 | `needs`, `databases` | Services, and databases whose schema invalidates the check |
 | `from` | Earliest tier where the check is required (default `ready`) |
 | `runner`, `shards`, `estimateSeconds` | Sizing and the fallback duration |
@@ -390,7 +462,7 @@ that turns outcomes into evidence and evidence into a reviewed config change.
 | --- | --- | --- | --- |
 | Durations per check and per test file | JUnit reports, job timings | Shard packing, estimates, cost | No |
 | Failure rate per check | Non-flaky outcomes | Push-tier ranking | No: ranking only adds |
-| Failure and flaky models (`.gate/model.json`) | Replay rows, `gate train` | Push-tier ranking; flaky findings | No: ranking only adds, flaky only advises |
+| Ranking and flaky models (`.gate/model.json`, `.gate/risk.json`) | Replay rows, `gate train` | Push-tier ranking; flaky findings | No: ranking only adds, flaky only advises |
 | A check has earned enforcement | 300 failures, zero misses | Proposed `mode: enforce` | Only after a person merges it |
 | A check missed | Any miss | Proposed `mode: shadow`, naming the uncovered files | It widens |
 | Where precision is lost | Fallbacks, unclaimed files, global-invalidator share | A list of rules worth writing | No |
@@ -412,6 +484,7 @@ statistics only decide when a rule has earned trust.
 | `.gate/history.json` | Yes | Median duration and failure rate per check. Read by `decide`, written by `gate learn` |
 | `.gate/journal.jsonl` | Yes | Append-only log: one line per `gate learn` run with its window, policy hash and every step proposed or applied |
 | `.gate/model.json` | Yes, when trained | The advisory ranking and flaky models. Written by `gate train`; its hash is part of the policy |
+| `.gate/risk.json` | Optional | The results gate has seen, which a schema-2 model reads as evidence. Written by `gate train`; not part of the policy, because each record holds the evidence it read |
 | `.gate/timings.json` | Optional | Per-test-file durations for shard packing |
 | `.gate/ledger.jsonl` | No (CI cache) | `(check, input hash)` pairs that passed |
 | `.gate/decision.json`, `.gate/records/`, `.gate/results/` | No | Decision records and results of the current run |

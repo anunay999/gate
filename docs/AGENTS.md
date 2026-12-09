@@ -75,6 +75,7 @@ or was made under a different config.
 | A new project or package | Add its checks to `ci.config.json`, then `gate generate` |
 | A top-level file or folder no project owns | Add a rule for it, or every check runs when it changes |
 | An import with a computed path in test code | Declare its targets in the check's `dynamicImports` |
+| Code reached by tests that reads files at run time (`fs`, globs, `import.meta.glob`) | Declare them in the check's `reads`; `gate diagnose` prints the entry |
 | A test that reads a non-code file | Nothing if the file is inside the project; otherwise list it in `inputs` |
 
 After any config edit:
