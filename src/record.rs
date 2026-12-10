@@ -22,6 +22,11 @@ pub enum Code {
     DeclaredEdge,
     TestFileChanged,
     TestImportsChangedFile,
+    /// Mapped checks: a file a test declares it reads (`reads`) changed.
+    TestReadsChangedFile,
+    /// Mapped checks: a test reads files it does not declare, so it runs
+    /// whenever the check's project changes.
+    UndeclaredFileRead,
     UnmappedFileInScope,
     MapFallback,
     // Why a check runs although Layer 1 does not require it here.
@@ -98,6 +103,9 @@ pub struct RunItem {
     pub files: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub files_total: Option<usize>,
+    /// With `files`: why each test file was selected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_reasons: Option<BTreeMap<String, Code>>,
     /// Shadow items: what an enforcing decision would have done instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub would_skip: Option<Reason>,
@@ -164,6 +172,9 @@ pub struct Inputs {
     pub changed_files: usize,
     pub lookups: BTreeMap<String, Lookup>,
     pub history: BTreeMap<String, Hist>,
+    /// What a schema-2 model read about recent results (see `risk::Evidence`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<crate::risk::Evidence>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -268,6 +279,9 @@ pub fn phrase(r: &Reason) -> String {
         Code::DeclaredEdge => detail.replace(" -> ", " → "),
         Code::TestFileChanged => format!("test file changed: {files}"),
         Code::TestImportsChangedFile => format!("its tests import {files}"),
+        Code::TestReadsChangedFile => format!("its tests read {files}"),
+        Code::UndeclaredFileRead if !detail.is_empty() => format!("{detail}: {files}"),
+        Code::UndeclaredFileRead => format!("a test reads undeclared files: {files}"),
         Code::UnmappedFileInScope => format!("non-code file next to its tests: {files}"),
         Code::MapFallback => "import map incomplete, so the whole suite runs".into(),
         Code::RankedHighRisk => format!("pulled forward: likely to fail (score {:.2})", r.score.unwrap_or_default()),

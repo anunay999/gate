@@ -13,6 +13,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 const TS_EXT: [&str; 8] = ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"];
 const RESOLVE_EXT: [&str; 10] = ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "json", "d.ts"];
+/// Modules whose use means a file reads the file system (or starts a process
+/// that may) at run time, which no import edge shows.
+const FS_MODULES: [&str; 14] = [
+    "fs", "node:fs", "fs/promises", "node:fs/promises", "fs-extra", "graceful-fs", "glob", "fast-glob", "globby", "tinyglobby", "dotenv",
+    "child_process", "node:child_process", "execa",
+];
 
 pub fn ext(path: &str) -> &str {
     let file = path.rsplit('/').next().unwrap_or(path);
@@ -31,6 +37,8 @@ struct Parsed {
     /// Python only: (module, imported names) pairs.
     py: Vec<(String, Vec<String>)>,
     dynamic: bool,
+    /// Reads files or lists directories at run time.
+    reads: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -50,6 +58,11 @@ pub struct TestMap {
     pub unresolved: Vec<String>,
     /// Files with a non-literal dynamic import.
     pub dynamic: Vec<String>,
+    /// Files a declared reader may read: inputs of whatever reaches the reader,
+    /// but not walked, since reading a file does not run its imports.
+    pub read: BTreeSet<String>,
+    /// Files that read the file system at run time and declare nothing they read.
+    pub undeclared_reads: Vec<String>,
 }
 
 impl TestMap {
@@ -83,6 +96,16 @@ pub struct MapOptions {
     pub generated: Option<globset::GlobSet>,
     /// Files with a computed import (a glob) -> the files they may load.
     pub dynamic: Vec<(globset::GlobSet, globset::GlobSet)>,
+    /// Files that read other files at run time (a glob) -> the files they may read.
+    pub reads: Vec<(globset::GlobSet, globset::GlobSet)>,
+}
+
+impl MapOptions {
+    /// What a check's config declares, plus the config's build outputs.
+    pub fn for_check(cfg: &crate::config::Config, check: &crate::config::Check) -> Result<MapOptions> {
+        let pairs = |m: &BTreeMap<String, Vec<String>>| m.iter().map(|(k, v)| Ok((crate::config::globset(std::slice::from_ref(k))?, crate::config::globset(v)?))).collect::<Result<Vec<_>>>();
+        Ok(MapOptions { generated: Some(crate::config::globset(&cfg.generated)?), dynamic: pairs(&check.dynamic_imports)?, reads: pairs(&check.reads)? })
+    }
 }
 
 /// Parses and resolves imports. Parse results are cached by blob id, so the
@@ -95,6 +118,11 @@ pub struct Importer {
     re_ts_template: Regex,
     re_py: Regex,
     re_py_dynamic: Regex,
+    re_ts_reads: Regex,
+    re_py_reads: Regex,
+    re_ts_ident_load: Regex,
+    re_ts_const: Regex,
+    re_ts_local_require: Regex,
 }
 
 impl Default for Importer {
@@ -119,6 +147,11 @@ impl Importer {
             re_ts_template: Regex::new(r"\b(?:import|require)\s*\(\s*`([^`$\n]*)\$\{").unwrap(),
             re_py: Regex::new(r"(?m)^[ \t]*(?:from[ \t]+([.\w]+)[ \t]+import[ \t]+(\([^)]*\)|[^\n#]+)|import[ \t]+([^\n#]+))").unwrap(),
             re_py_dynamic: Regex::new(r"\b(?:import_module|__import__)\s*\(\s*[A-Za-z_]").unwrap(),
+            re_ts_reads: Regex::new(r"\bimport\.meta\.glob\b|\bBun\.(?:file|Glob|spawn|spawnSync)\b|\bnew\s+Glob\s*\(|\bprocess\.cwd\s*\(").unwrap(),
+            re_py_reads: Regex::new(r"\bopen\s*\(|\.(?:read_text|read_bytes|iterdir|r?glob)\s*\(|\bos\.(?:listdir|walk|scandir)\s*\(|\bglob\.i?glob\s*\(|\bsubprocess\.").unwrap(),
+            re_ts_ident_load: Regex::new(r"\b(import|require|jest\.mock|vi\.mock|jest\.requireActual|vi\.importActual)\s*\(\s*([A-Za-z_$][\w$]*)\s*[,)]").unwrap(),
+            re_ts_const: Regex::new(r#"\bconst\s+([A-Za-z_$][\w$]*)\s*=\s*['"]([^'"\n$]+)['"]"#).unwrap(),
+            re_ts_local_require: Regex::new(r"\b(?:function\s+require\s*\(|(?:const|let|var)\s+require\s*=)").unwrap(),
         }
     }
 
@@ -145,15 +178,34 @@ impl Importer {
                     }
                 }
                 p.dynamic = self.re_py_dynamic.is_match(&text);
+                p.reads = self.re_py_reads.is_match(&text);
             } else {
                 let text = strip_comments(&text);
                 let mut specs = BTreeSet::new();
                 for re in &self.re_ts {
                     for cap in re.captures_iter(&text) {
-                        specs.insert(cap[1].to_string());
+                        if !in_quotes(&text, cap.get(0).unwrap().start()) {
+                            specs.insert(cap[1].to_string());
+                        }
                     }
                 }
-                p.dynamic = self.re_ts_dynamic.is_match(&text);
+                // `require(PATH)` with `const PATH = "./x"` in the same file loads ./x.
+                // A file's own function named `require` loads nothing.
+                let consts: HashMap<&str, &str> = self.re_ts_const.captures_iter(&text).map(|c| (c.get(1).unwrap().as_str(), c.get(2).unwrap().as_str())).collect();
+                let local_require = self.re_ts_local_require.is_match(&text);
+                let mut resolved_calls: BTreeSet<usize> = BTreeSet::new();
+                for cap in self.re_ts_ident_load.captures_iter(&text) {
+                    let at = cap.get(0).unwrap().start();
+                    if let Some(lit) = consts.get(&cap[2]) {
+                        specs.insert(lit.to_string());
+                        resolved_calls.insert(at);
+                    }
+                }
+                p.dynamic = self
+                    .re_ts_dynamic
+                    .find_iter(&text)
+                    .any(|m| !resolved_calls.contains(&m.start()) && !(local_require && m.as_str().starts_with("require")) && !in_quotes(&text, m.start()));
+                p.reads = specs.iter().any(|s| FS_MODULES.contains(&s.as_str())) || self.re_ts_reads.is_match(&text);
                 // `import(\`./x?v=${n}\`)` always loads ./x; any other
                 // interpolated path is a computed import.
                 for cap in self.re_ts_template.captures_iter(&text) {
@@ -383,6 +435,21 @@ impl Importer {
         Ok(out)
     }
 
+    /// A declared reader gets an edge to every file it may read, as a leaf. A
+    /// reader that declares nothing is listed: its tests are always selected.
+    fn declare_reads(tree: &Tree, opts: &MapOptions, file: &str, reads: bool, deps: &mut BTreeSet<String>, m: &mut TestMap) {
+        match opts.reads.iter().find(|(who, _)| who.is_match(file)).map(|(_, t)| t) {
+            Some(targets) => {
+                for p in tree.files.keys().filter(|p| targets.is_match(p.as_str()) && p.as_str() != file) {
+                    deps.insert(format!("read:{p}"));
+                    m.read.insert(p.clone());
+                }
+            }
+            None if reads => m.undeclared_reads.push(file.to_string()),
+            None => {}
+        }
+    }
+
     /// Walk imports from `entrypoints` and return everything they reach.
     pub fn map(&mut self, repo: &Repo, tree: &Tree, graph: &Graph, opts: &MapOptions, entrypoints: &[String]) -> Result<TestMap> {
         let mut m = TestMap::default();
@@ -424,6 +491,7 @@ impl Importer {
                 if parsed.dynamic {
                     m.dynamic.push(file.clone());
                 }
+                Self::declare_reads(tree, opts, &file, parsed.reads, &mut deps, &mut m);
             } else if TS_EXT.contains(&ext(&file)) {
                 let parsed = self.parse(repo, &file, oid)?.clone();
                 for spec in &parsed.specs {
@@ -441,21 +509,101 @@ impl Importer {
                         None => m.dynamic.push(file.clone()),
                     }
                 }
+                Self::declare_reads(tree, opts, &file, parsed.reads, &mut deps, &mut m);
             }
-            for d in &deps {
+            let mut edges = BTreeSet::new();
+            for d in deps {
                 if let Some(pkg) = d.strip_prefix("pkg:") {
                     m.packages.insert(pkg.to_string());
+                    edges.insert(d);
+                } else if let Some(p) = d.strip_prefix("read:") {
+                    edges.insert(p.to_string());
                 } else {
                     stack.push(d.clone());
+                    edges.insert(d);
                 }
             }
-            m.edges.insert(file, deps);
+            m.edges.insert(file, edges);
         }
         m.unresolved.sort();
         m.unresolved.dedup();
         m.dynamic.sort();
+        m.undeclared_reads.sort();
         Ok(m)
     }
+}
+
+/// Whether byte `at` of `text` (comments already blanked) sits inside a
+/// single- or double-quoted string. Such strings end at the line, so the scan
+/// starts there; a regex literal is skipped so a quote in it opens nothing. A
+/// line that continues a template literal reads as code, which keeps the match.
+fn in_quotes(text: &str, at: usize) -> bool {
+    let b = text.as_bytes();
+    let start = text[..at].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let mut quote: Option<u8> = None;
+    let mut prev = b'\n';
+    let mut i = start;
+    while i < at {
+        let c = b[i];
+        match quote {
+            Some(_) if c == b'\\' => i += 1,
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == b'\'' || c == b'"' => quote = Some(c),
+            None if c == b'`' => return false,
+            None if c == b'/' && b"(,=:[!&|?{};+\n".contains(&prev) => {
+                // A regex literal: skip to its closing slash.
+                i += 1;
+                let mut class = false;
+                while i < at && (b[i] != b'/' || class) {
+                    match b[i] {
+                        b'\\' => i += 1,
+                        b'[' => class = true,
+                        b']' => class = false,
+                        _ => {}
+                    }
+                    i += 1;
+                }
+            }
+            None => {}
+        }
+        if !c.is_ascii_whitespace() {
+            prev = c;
+        }
+        i += 1;
+    }
+    quote.is_some()
+}
+
+/// Paths a reader names in string literals that exist in the tree, relative
+/// to its directory, its project's root or the repository: a starting point
+/// for its `reads` entry. A directory becomes `dir/**`.
+pub fn suggest_reads(repo: &Repo, tree: &Tree, graph: &Graph, file: &str) -> Result<Vec<String>> {
+    let Some(oid) = tree.files.get(file) else { return Ok(vec![]) };
+    let text = strip_comments(&String::from_utf8_lossy(&repo.blob(oid)?));
+    let dir = file.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    let root = graph.owner(file).and_then(|o| graph.projects.get(o)).map(|p| p.root.as_str()).unwrap_or("");
+    let lit = Regex::new(r#"['"`]([\w@.\-][\w@./\-]*)['"`]"#).unwrap();
+    let mut out = BTreeSet::new();
+    for cap in lit.captures_iter(&text) {
+        let s = cap[1].trim_end_matches('/');
+        if !s.contains('/') && !s.contains('.') && s.len() < 3 {
+            continue;
+        }
+        for base in [dir, root, ""] {
+            let Some(p) = normalize(&format!("{base}/{s}")).filter(|p| !p.is_empty() && p != file) else { continue };
+            if tree.files.contains_key(&p) {
+                out.insert(p);
+                break;
+            }
+            let prefix = format!("{p}/");
+            if tree.files.range(prefix.clone()..).next().is_some_and(|(k, _)| k.starts_with(&prefix)) {
+                out.insert(format!("{p}/**"));
+                break;
+            }
+        }
+    }
+    Ok(out.into_iter().collect())
 }
 
 /// Drop comments and trailing commas so a tsconfig parses as JSON.

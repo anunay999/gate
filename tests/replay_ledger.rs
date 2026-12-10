@@ -88,7 +88,7 @@ fn a_check_deferred_on_an_early_push_leaves_no_pass_in_the_ledger() {
         passed(2, 21, "web:unit", t2),
         passed(2, 22, "web:integration", t2),
     ];
-    let opts = Options { workflow: "CI".into(), records_dir: None, threads: 1, limit: None, sample: None, export_rows: None };
+    let opts = Options { workflow: "CI".into(), records_dir: None, threads: 1, limit: None, sample: None, export_rows: None, tests: Default::default(), holdout_from: None };
     let report = run(&dir, &cfg, &runs, &jobs, &opts).unwrap();
 
     // web:unit runs from the push tier, so its pass on the first push is real and the

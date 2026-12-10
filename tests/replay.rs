@@ -91,7 +91,7 @@ fn history(prs: &[(&str, bool, u64)], release: &[&str]) -> History {
 }
 
 fn replay(h: &History, sample: Option<u64>) -> replay::Report {
-    let opts = Options { workflow: "CI".into(), records_dir: None, threads: 1, limit: None, sample, export_rows: None };
+    let opts = Options { workflow: "CI".into(), records_dir: None, threads: 1, limit: None, sample, export_rows: None, tests: Default::default(), holdout_from: None };
     replay::run(&h.dir, &h.cfg, &h.runs, &h.jobs, &opts).unwrap()
 }
 
@@ -124,4 +124,64 @@ fn a_commit_whose_only_failure_is_flaky_is_not_a_failing_commit() {
     let r = replay(&h, None);
     assert_eq!((r.failures, r.flaky_on_same_hash), (0, 1));
     assert_eq!(r.failing_commits, 0);
+}
+
+#[test]
+fn a_slice_is_billed_and_judged_from_per_file_rows() {
+    // Two pull requests change search.mjs, so the decision runs web:integration on
+    // the search test only. Its job fails on both: once in the search test, once in
+    // the cart test the slice left out.
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("repo");
+    copy_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/monorepo"), &dir);
+    git(&dir, &["init", "-q", "-b", "main"]);
+    git(&dir, &["add", "-A"]);
+    git(&dir, &["commit", "-q", "-m", "baseline"]);
+    let main = git(&dir, &["rev-parse", "HEAD"]);
+    git(&dir, &["update-ref", "refs/remotes/origin/main", &main]);
+    let cfg = Config::load(&dir.join("ci.config.json")).unwrap();
+    let (mut runs, mut jobs) = (Vec::new(), Vec::new());
+    let mut tests = std::collections::HashMap::new();
+    for (k, failing) in [(0u64, "test/search.integration.test.mjs"), (1, "test/cart.integration.test.mjs")] {
+        git(&dir, &["checkout", "-q", "-B", &format!("pr{k}"), &main]);
+        std::fs::write(dir.join("apps/web/src/search.mjs"), format!("export const search = (items, q) => items.filter(() => {k} >= 0 && q);\n")).unwrap();
+        git(&dir, &["commit", "-qam", "change"]);
+        let sha = git(&dir, &["rev-parse", "HEAD"]);
+        runs.push(Run {
+            id: k + 1,
+            name: Some("CI".into()),
+            event: "pull_request".into(),
+            conclusion: Some("failure".into()),
+            head_sha: sha.clone(),
+            head_branch: Some(format!("pr{k}")),
+            run_attempt: Some(1),
+            created_at: format!("2099-01-01T00:0{k}:00Z"),
+            pull_requests: vec![PullRef { number: k + 1, base: "main".into(), base_sha: String::new(), head_ref: String::new() }],
+        });
+        jobs.push(Job {
+            run_id: k + 1,
+            id: 100 + k,
+            name: "web:integration".into(),
+            conclusion: Some("failure".into()),
+            started_at: Some("2099-01-01T01:00:00Z".into()),
+            completed_at: Some("2099-01-01T01:10:00Z".into()),
+            labels: vec![],
+            run_attempt: Some(1),
+            head_sha: sha,
+            steps: vec![],
+        });
+        // Ten minutes: 100 s of setup, 500 s of tests, of which the search test is 100 s.
+        let file = |name: &str, seconds: f64| (format!("test/{name}.integration.test.mjs"), seconds, failing.contains(name));
+        tests.insert(100 + k, gate::testlog::JobTests { phase: 500.0, expired: false, files: vec![file("search", 100.0), file("cart", 400.0)] });
+    }
+    let opts = Options { workflow: "CI".into(), threads: 1, tests, ..Default::default() };
+    let r = replay::run(&dir, &cfg, &runs, &jobs, &opts).unwrap();
+    let s = &r.slices["web:integration"];
+    assert_eq!((s.runs, s.runs_with_rows), (2, 2));
+    // 100 s setup + 100 s of tests, billed by the minute: 4 minutes of each 10.
+    assert_eq!((s.minutes_full_with_rows, s.minutes_slice_with_rows), (20.0, 8.0));
+    assert_eq!((s.failures_inside, s.failures_outside), (1, 1));
+    assert_eq!(r.slice_misses[0].failing, ["test/cart.integration.test.mjs"]);
+    // The slice numbers are new fields; the check-level replay still counts both failures as caught.
+    assert!(r.misses.is_empty());
 }

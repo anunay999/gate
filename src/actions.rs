@@ -198,6 +198,133 @@ impl Api {
     }
 }
 
+impl Api {
+    /// Download `path` (following redirects) into `dest`. Returns the HTTP
+    /// status; waits out rate limits like `get`.
+    fn download(&self, path: &str, dest: &Path) -> Result<u32> {
+        let url = format!("{}/{path}", self.base.trim_end_matches('/'));
+        for _ in 0..10 {
+            let mut cmd = std::process::Command::new("curl");
+            cmd.args(["-sS", "-L", "--compressed", "--max-time", "900", "-o"]).arg(dest).args(["-D", "-", "-w", "\n%{http_code}"]);
+            cmd.args(["-H", "Accept: application/vnd.github+json", "-H", "X-GitHub-Api-Version: 2022-11-28", "-H", "User-Agent: gate-fetch"]);
+            if self.token.is_some() {
+                cmd.args(["-H", "@-"]);
+            }
+            let mut child = cmd.arg(&url).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().context("running curl")?;
+            let mut stdin = child.stdin.take().expect("stdin is piped");
+            if let Some(t) = &self.token {
+                writeln!(stdin, "Authorization: Bearer {t}")?;
+            }
+            drop(stdin);
+            let out = child.wait_with_output()?;
+            let text = String::from_utf8_lossy(&out.stdout);
+            let status: u32 = text.lines().last().and_then(|l| l.trim().parse().ok()).unwrap_or(0);
+            // On an error there is no redirect, so the last header block is GitHub's.
+            let (_, headers, _) = split_response(text.as_bytes());
+            let body = if status >= 400 { std::fs::read_to_string(dest).unwrap_or_default() } else { String::new() };
+            match status {
+                200..=299 => return Ok(status),
+                _ => match retry_after(status, &headers, &body, epoch_now()) {
+                    Some(wait) => {
+                        eprintln!("gate: {url}: HTTP {status}; retrying in {wait}s");
+                        std::thread::sleep(std::time::Duration::from_secs(wait));
+                    }
+                    None => return Ok(status),
+                },
+            }
+        }
+        bail!("{url}: still failing after 10 attempts; rerun to resume")
+    }
+}
+
+/// Whether a job is one `--logs-for` names: a glob over the whole name or its
+/// last `a / b` segment.
+fn names_job(patterns: &globset::GlobSet, name: &str) -> bool {
+    patterns.is_match(name) || patterns.is_match(name.rsplit(" / ").next().unwrap_or(name))
+}
+
+/// Download the logs of the jobs in `out/jobs.jsonl` whose name matches one of
+/// `patterns`, and append what they say per test file to `out/tests.jsonl`.
+/// Every failed job is fetched; of the rest, every job of one run in `sample`
+/// (all shards of a run together, so a run's suite is complete). Resumable:
+/// jobs already in `tests.jsonl` are skipped. A log GitHub no longer has
+/// (HTTP 404 or 410) leaves an `expired` row so it is not asked for again.
+pub fn fetch_logs(api: &Api, repo: &str, out: &Path, patterns: &[String], sample: u64, parallel: usize) -> Result<()> {
+    // Job names hold `/` ("Jest (1/3)"), so `*` crosses it here.
+    let mut b = globset::GlobSetBuilder::new();
+    for p in patterns {
+        b.add(globset::Glob::new(p).with_context(|| format!("bad --logs-for glob '{p}'"))?);
+    }
+    let set = b.build()?;
+    let jobs: Vec<Job> = read_jsonl(&out.join("jobs.jsonl"))?;
+    let tests_path = out.join("tests.jsonl");
+    let done = ids(&tests_path, "job")?;
+    let hash = |id: u64| id.to_string().bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+    let mut todo: Vec<&Job> = jobs
+        .iter()
+        .filter(|j| names_job(&set, &j.name) && !done.contains(&j.id))
+        .filter(|j| match j.conclusion.as_deref() {
+            Some("failure") => true,
+            Some("success") => sample <= 1 || hash(j.run_id) % sample == 0,
+            _ => false,
+        })
+        .collect();
+    todo.sort_by_key(|j| (j.run_id, j.id));
+    todo.dedup_by_key(|j| j.id);
+    eprintln!("gate: {} job logs to fetch", todo.len());
+    let file = std::sync::Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&tests_path)?);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let counts = std::sync::Mutex::new((0usize, 0usize, 0usize));
+    std::thread::scope(|s| -> Result<()> {
+        let workers: Vec<_> = (0..parallel.max(1))
+            .map(|w| {
+                let (todo, file, next, counts) = (&todo, &file, &next, &counts);
+                s.spawn(move || -> Result<()> {
+                    let tmp = out.join(format!(".log-{w}.tmp"));
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let Some(j) = todo.get(i) else { break };
+                        let status = api.download(&format!("repos/{repo}/actions/jobs/{}/logs", j.id), &tmp)?;
+                        let rows = match status {
+                            200..=299 => {
+                                let f = std::fs::File::open(&tmp)?;
+                                crate::testlog::parse(std::io::BufReader::new(f)).rows(j.id)
+                            }
+                            404 | 410 => vec![crate::testlog::Row { job: j.id, expired: true, ..Default::default() }],
+                            other => bail!("job {} logs: HTTP {other}", j.id),
+                        };
+                        let _ = std::fs::remove_file(&tmp);
+                        let mut c = counts.lock().unwrap();
+                        if rows[0].expired {
+                            c.1 += 1;
+                        } else {
+                            c.0 += 1;
+                            c.2 += rows.len() - 1;
+                        }
+                        let mut text = String::new();
+                        for r in &rows {
+                            text.push_str(&serde_json::to_string(r)?);
+                            text.push('\n');
+                        }
+                        file.lock().unwrap().write_all(text.as_bytes())?;
+                        if (c.0 + c.1) % 20 == 0 {
+                            eprintln!("gate: {} of {} logs ({} gone)", c.0 + c.1, todo.len(), c.1);
+                        }
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
+        for w in workers {
+            w.join().expect("log worker finishes")?;
+        }
+        Ok(())
+    })?;
+    let c = counts.into_inner().unwrap();
+    eprintln!("gate: read {} job logs ({} test files); {} were no longer available", c.0, c.2, c.1);
+    Ok(())
+}
+
 fn epoch_now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }

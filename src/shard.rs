@@ -3,7 +3,11 @@
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use crate::actions::Job;
+use crate::config::Config;
+use crate::testlog::JobTests;
+use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write;
 use std::path::Path;
 
 /// suite -> test file -> seconds (millisecond precision, stored as integer ms).
@@ -88,6 +92,131 @@ pub fn plan(files: &[String], known: &BTreeMap<String, u64>, total: usize) -> Pl
     Plan { basis, shards, seconds: load.iter().map(|ms| *ms as f64 / 1000.0).collect() }
 }
 
+/// One observed run of a check, cut into the pieces shards could take apart.
+struct Execution {
+    /// Seconds every shard pays again: checkout, install, build.
+    setup: f64,
+    /// Seconds of each unit, scaled so they add up to the measured test time:
+    /// a job that runs files side by side reports more file seconds than wall seconds.
+    units: Vec<f64>,
+    /// The longest unit as measured: no shard finishes before it does.
+    largest: f64,
+}
+
+impl Execution {
+    fn new(setup: f64, units: Vec<f64>, wall: f64) -> Execution {
+        let largest = units.iter().cloned().fold(0.0, f64::max);
+        let sum: f64 = units.iter().sum();
+        let scale = if sum > 0.0 { wall / sum } else { 1.0 };
+        Execution { setup, units: units.into_iter().map(|u| u * scale).collect(), largest }
+    }
+
+    /// Wall seconds of the busiest of `n` shards.
+    fn wall(&self, n: usize) -> f64 {
+        self.setup + busiest(&self.units, n).max(self.largest)
+    }
+}
+
+/// Seconds the busiest of `n` shards takes when the units are dealt longest first.
+fn busiest(units: &[f64], n: usize) -> f64 {
+    let mut sorted = units.to_vec();
+    sorted.sort_by(|a, b| b.total_cmp(a));
+    let mut load = vec![0f64; n.max(1)];
+    for u in sorted {
+        let i = (0..load.len()).min_by(|a, b| load[*a].total_cmp(&load[*b])).unwrap();
+        load[i] += u;
+    }
+    load.into_iter().fold(0.0, f64::max)
+}
+
+fn percentile(v: &mut [f64], p: usize) -> f64 {
+    if v.is_empty() {
+        return 0.0;
+    }
+    v.sort_by(f64::total_cmp);
+    v[(v.len() * p / 100).min(v.len() - 1)]
+}
+
+/// The runs of one check as executions. With per-file rows a run's test files are the
+/// units and its setup is the slowest job's time outside the test steps. Without them
+/// the units are the job steps that run a part of the check's command, and every other
+/// step is setup each shard pays again.
+fn executions(cfg: &Config, id: &str, jobs: &[Job], tests: &HashMap<u64, JobTests>) -> (Vec<Execution>, &'static str) {
+    let check = &cfg.checks[id];
+    let mine: Vec<&Job> = jobs.iter().filter(|j| j.conclusion.as_deref() == Some("success") && crate::replay::claims(id, check, &j.name)).collect();
+    let mut runs: BTreeMap<(u64, u32), Vec<&Job>> = BTreeMap::new();
+    for j in &mine {
+        runs.entry((j.run_id, j.run_attempt.unwrap_or(1))).or_default().push(j);
+    }
+    let with_rows: Vec<Execution> = runs
+        .values()
+        .filter_map(|js| {
+            let rows: Vec<&JobTests> = js.iter().map(|j| tests.get(&j.id).filter(|t| !t.expired && !t.files.is_empty())).collect::<Option<_>>()?;
+            let setup = js.iter().zip(&rows).map(|(j, t)| (j.seconds() as f64 - t.phase).max(0.0)).fold(0.0, f64::max);
+            let units = rows.iter().flat_map(|t| t.files.iter().map(|f| f.1)).collect();
+            Some(Execution::new(setup, units, rows.iter().map(|t| t.phase).sum()))
+        })
+        .collect();
+    if !with_rows.is_empty() {
+        return (with_rows, "test files");
+    }
+    let parts: Vec<&str> = check.command.split("&&").map(str::trim).collect();
+    let steps = mine
+        .iter()
+        .map(|j| {
+            let units: Vec<f64> = j
+                .steps
+                .iter()
+                .filter(|s| s.name.strip_prefix("Run ").is_some_and(|run| parts.contains(&run.trim())))
+                .filter_map(|s| Some((crate::actions::epoch(s.completed_at.as_deref()?)? - crate::actions::epoch(s.started_at.as_deref()?)?) as f64))
+                .collect();
+            let sum = units.iter().sum::<f64>();
+            Execution::new((j.seconds() as f64 - sum).max(0.0), units, sum)
+        })
+        .collect();
+    (steps, "steps that run a part of its command")
+}
+
+/// How many balanced shards bring a check's slow runs under `target` seconds, from
+/// its observed runs. Assumes each shard pays the full setup again and the units are
+/// dealt longest first, which is the best any split can do.
+pub fn advise(cfg: &Config, id: &str, jobs: &[Job], tests: &HashMap<u64, JobTests>, target: f64, max: usize) -> String {
+    let (runs, basis) = executions(cfg, id, jobs, tests);
+    let mut o = String::new();
+    if runs.is_empty() {
+        let _ = writeln!(o, "{id}: no successful runs in this history");
+        return o;
+    }
+    if runs.iter().all(|r| r.units.is_empty()) {
+        let _ = writeln!(o, "{id}: no per-file rows, and no job step runs a part of its command, so nothing says how the work splits");
+        return o;
+    }
+    let at = |n: usize| {
+        let mut w: Vec<f64> = runs.iter().map(|r| r.wall(n)).collect();
+        (percentile(&mut w, 50), percentile(&mut w, 90))
+    };
+    let mut setup: Vec<f64> = runs.iter().map(|r| r.setup).collect();
+    let mut largest: Vec<f64> = runs.iter().map(|r| r.setup + r.largest).collect();
+    let setup = percentile(&mut setup, 50);
+    let _ = writeln!(o, "## {id}\n\n{} runs, split by {basis}; setup p50 {setup:.0} s. Target: p90 under {target:.0} s.\n", runs.len());
+    let _ = writeln!(o, "| Shards | p50 s | p90 s | Runner minutes vs one shard (p50) |\n| ---: | ---: | ---: | ---: |");
+    let (one, _) = at(1);
+    let mut pick = None;
+    for n in 1..=max.max(1) {
+        let (p50, p90) = at(n);
+        let _ = writeln!(o, "| {n} | {p50:.0} | {p90:.0} | {:.2}x |", (one + (n - 1) as f64 * setup) / one.max(1.0));
+        if pick.is_none() && p90 < target {
+            pick = Some(n);
+        }
+    }
+    let floor = percentile(&mut largest, 90);
+    let _ = match pick {
+        Some(n) => writeln!(o, "\nProposal: {n} shard{}.", if n == 1 { "" } else { "s" }),
+        None => writeln!(o, "\nNo shard count up to {max} gets p90 under {target:.0} s: setup plus the single largest {} is {floor:.0} s at p90.", if basis == "test files" { "test file" } else { "step" }),
+    };
+    o
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -107,6 +236,46 @@ mod tests {
         assert_eq!(p.basis, "time");
         assert!(max - min <= 12.0, "lanes {:?}", p.seconds);
         assert_eq!(p.shards.iter().map(Vec::len).sum::<usize>(), 6);
+    }
+
+    fn job(id: u64, name: &str, steps: &[(&str, i64)]) -> Job {
+        let mut t = 0;
+        let steps = steps
+            .iter()
+            .map(|(n, secs)| {
+                let s = crate::actions::Step { name: n.to_string(), conclusion: Some("success".into()), started_at: Some(stamp(t)), completed_at: Some(stamp(t + secs)) };
+                t += secs;
+                s
+            })
+            .collect();
+        Job { run_id: id, id, name: name.into(), conclusion: Some("success".into()), started_at: Some(stamp(0)), completed_at: Some(stamp(t)), labels: vec![], run_attempt: Some(1), head_sha: "x".into(), steps }
+    }
+
+    fn stamp(secs: i64) -> String {
+        format!("2026-01-01T00:{:02}:{:02}Z", secs / 60, secs % 60)
+    }
+
+    fn cfg() -> Config {
+        Config::parse(r#"{ "schema": 1, "checks": { "web:types": { "project": "web", "ciJobs": ["Web: types"], "command": "bun run lint && bun run tsc" } } }"#).unwrap()
+    }
+
+    #[test]
+    fn steps_of_the_command_split_and_the_rest_is_paid_by_every_shard() {
+        let jobs = [job(1, "Web: types", &[("Set up job", 10), ("Run bun run build", 20), ("Run bun run lint", 120), ("Run bun run tsc", 100)])];
+        let out = advise(&cfg(), "web:types", &jobs, &HashMap::new(), 180.0, 3);
+        // The build is not part of the command, so both shards pay it: 30 + 120.
+        assert!(out.contains("| 1 | 250 | 250 |") && out.contains("| 2 | 150 | 150 |"), "{out}");
+        assert!(out.contains("Proposal: 2 shards."), "{out}");
+    }
+
+    #[test]
+    fn no_shard_beats_the_longest_test_file() {
+        // Files run side by side: 120 file seconds in a 60 s test step.
+        let jobs = [job(1, "Web: types", &[("Set up job", 20), ("Run bun run lint", 60)])];
+        let tests = HashMap::from([(1, JobTests { phase: 60.0, expired: false, files: vec![("a".into(), 50.0, false), ("b".into(), 30.0, false), ("c".into(), 40.0, false)] })]);
+        let out = advise(&cfg(), "web:types", &jobs, &tests, 60.0, 3);
+        assert!(out.contains("| 1 | 80 | 80 |") && out.contains("| 2 | 70 | 70 |"), "{out}");
+        assert!(out.contains("setup plus the single largest test file is 70 s"), "{out}");
     }
 
     #[test]

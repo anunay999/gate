@@ -182,6 +182,7 @@ fn train_learns_from_rows_and_reports_on_a_time_split() {
                 test_files: 1,
                 keys: keys.clone(),
                 hist_fail: 0,
+                ..Default::default()
             });
         }
     }
@@ -338,4 +339,127 @@ fn diagnose_says_whether_to_retry_a_failure_from_the_flaky_model() {
     cfg.model = None;
     let findings = gate::diagnose::diagnose(&gate::diagnose::Inputs { cfg: &cfg, results: &results, timings: &timings, history: &history, report: None, missing: &[] });
     assert!(findings.iter().all(|f| f.probability.is_none()));
+}
+
+// ---------------------------------------------------------------------------
+// The evidence ranker (schema 2): evidence and the expected-cost rule.
+
+fn schema2(margin: f64, late_cost_minutes: f64) -> Arc<Model> {
+    let text = serde_json::json!({
+        "schema": 2, "featureNames": predict::FEATURES2.to_vec(), "features": predict::FEATURES2.to_vec(),
+        "booster": { "base": margin, "trees": [] }, "importance": {}, "trained": {},
+        "lateCostMinutes": late_cost_minutes,
+    });
+    Arc::new(Model::parse(text.to_string().as_bytes()).unwrap())
+}
+
+#[test]
+fn the_expected_cost_rule_pulls_a_check_forward_only_when_it_pays() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("repo");
+    copy_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/monorepo"), &dir);
+    git(&dir, &["init", "-q", "-b", "main"]);
+    git(&dir, &["add", "-A"]);
+    git(&dir, &["commit", "-q", "-m", "baseline"]);
+    let main = git(&dir, &["rev-parse", "HEAD"]);
+    let path = dir.join("apps/web/src/search.mjs");
+    std::fs::write(&path, std::fs::read_to_string(&path).unwrap().replacen("i.name.toLowerCase()", "i.name", 1)).unwrap();
+    git(&dir, &["commit", "-q", "-am", "change"]);
+    let head = git(&dir, &["rev-parse", "HEAD"]);
+    let repo = Repo::open(&dir).unwrap();
+    let base = Config::load(&dir.join("ci.config.json")).unwrap();
+    let decide = |cfg: &Config, tier: Tier| gate::decide_at(&repo, cfg, &main, &head, tier, "test", &Ledger::empty(), &BTreeMap::new()).unwrap();
+    let ranked = |r: &gate::record::Record| r.run.iter().filter(|i| i.layer == Layer::Ranked).map(|i| i.check.clone()).collect::<Vec<_>>();
+    let with = |margin: f64, late: f64, cfg_late: Option<u64>| {
+        let mut c = base.clone();
+        c.model = Some(schema2(margin, late));
+        c.ranking.late_cost_minutes = cfg_late;
+        c
+    };
+
+    // The deferred suite bills one minute. P = 0.88 against a 10-minute late cost pays; P = 0.05 does not.
+    let likely = with(2.0, 10.0, None);
+    let unlikely = with(-3.0, 10.0, None);
+    let push = decide(&likely, Tier::Push);
+    assert_eq!(ranked(&push), vec!["web:integration".to_string()]);
+    assert_eq!(push.run.iter().find(|i| i.check == "web:integration").unwrap().reason.score, Some(0.881));
+    assert!(ranked(&decide(&unlikely, Tier::Push)).is_empty());
+    // The config's late cost wins over the model's: at an hour, P = 0.05 pays for a minute.
+    assert_eq!(ranked(&decide(&with(-3.0, 10.0, Some(60)), Tier::Push)), vec!["web:integration".to_string()]);
+
+    // Advisory only: the required set and the ready tier do not move.
+    let formula = decide(&base, Tier::Push);
+    for item in formula.run.iter().filter(|i| i.layer == Layer::Required) {
+        assert!(push.run.iter().any(|x| x.check == item.check && x.layer == Layer::Required), "{} lost", item.check);
+    }
+    let strip = |r: &gate::record::Record| r.run.iter().map(|i| (i.check.clone(), i.layer)).collect::<Vec<_>>();
+    assert_eq!(strip(&decide(&likely, Tier::Ready)), strip(&decide(&base, Tier::Ready)));
+
+    // The record carries the evidence it read and replays byte for byte from it.
+    assert!(push.inputs.evidence.as_ref().is_some_and(|e| e.checks.contains_key("web:integration")));
+    assert_eq!(gate::replay_record(&repo, &likely, &push).unwrap().to_json(), push.to_json());
+    // Without a model the record has no evidence field at all.
+    assert!(formula.inputs.evidence.is_none() && !formula.to_json().contains("evidence"));
+}
+
+fn row(t: i64, pull: &str, check: &str, push: bool, outcome: &str) -> Row {
+    Row {
+        t,
+        sha: format!("{t:040}"),
+        pull: Some(pull.into()),
+        tier: "ready".into(),
+        check: check.into(),
+        reason: Some("PROJECT_CHANGED".into()),
+        push,
+        est_seconds: 600,
+        hash: format!("{check}-{t}"),
+        outcome: Some(outcome.into()),
+        keys: vec!["apps/slow".into()],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn evidence_knows_only_what_a_decision_ran_and_only_once_it_finished() {
+    use gate::risk::{ran, RiskState};
+    let mut s = RiskState::default();
+    let meta = predict::Meta::default();
+    let keys = vec!["apps/slow".to_string()];
+    let ask = |s: &mut RiskState, at: i64| {
+        s.advance(at);
+        s.evidence(at, Some("#1"), &meta, &keys, &[("slow:e2e".to_string(), "slow:e2e-0".to_string())]).checks["slow:e2e"].clone()
+    };
+    // An early push the push tier decided: it ran slow:e2e (pulled forward) and it failed.
+    s.observe(&[&row(0, "#1", "slow:e2e", true, "fail")], |r| ran(r, false));
+    // Not finished yet ten minutes on: nothing known.
+    assert_eq!(ask(&mut s, 300).prev, None);
+    let later = ask(&mut s, 700);
+    assert_eq!((later.prev, later.prev_same_hash, later.pre_fail[0]), (Some(true), Some(true), 1));
+
+    // A failure on an early push the push tier did not run teaches nothing.
+    let mut quiet = RiskState::default();
+    quiet.observe(&[&row(0, "#1", "slow:e2e", false, "fail")], |r| ran(r, false));
+    let e = ask(&mut quiet, 10_000);
+    assert_eq!((e.prev, e.pre_fail[0], e.pre_runs[3]), (None, 0, 0));
+    // The last push runs the ready tier, which runs every affected check.
+    quiet.observe(&[&row(20_000, "#2", "slow:e2e", false, "fail")], |r| ran(r, true));
+    assert_eq!(ask(&mut quiet, 30_000).pre_fail[3], 1);
+    // Outside every window the counts are gone.
+    assert_eq!(ask(&mut quiet, 30_000 + 22 * 86_400).pre_fail[3], 0);
+}
+
+#[test]
+fn isotonic_calibration_is_monotone_and_matches_block_rates() {
+    // Raw scores that overstate: 0.2 is right 10% of the time, 0.6 is right 30%, 0.9 is right 30% too.
+    let mut pts = Vec::new();
+    for (raw, hits) in [(0.2, 1), (0.6, 3), (0.9, 3)] {
+        for i in 0..10 {
+            pts.push((raw, i < hits, 1.0));
+        }
+    }
+    let cal = predict::fit_isotonic(&pts);
+    let at = |p| predict::apply_isotonic(&cal, p);
+    assert!((at(0.2) - 0.1).abs() < 1e-9);
+    assert!((at(0.6) - 0.3).abs() < 1e-9 && (at(0.95) - 0.3).abs() < 1e-9);
+    assert!(at(0.0) <= at(0.5) && at(0.5) <= at(1.0));
 }

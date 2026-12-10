@@ -21,11 +21,15 @@ pub struct Targets {
     pub signal_seconds_p50: f64,
     /// `gate decide` at p95 must be below this.
     pub decide_seconds_p95: f64,
+    /// Billed minutes a failure found only at the ready tier costs, for the
+    /// cost-per-pull-request row. Unset: the report's own (a schema-2 model's).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub late_cost_minutes: Option<f64>,
 }
 
 impl Default for Targets {
     fn default() -> Self {
-        Targets { max_misses: 0, push_catch_failures: 0.95, push_catch_commits: 0.99, minutes_per_pull_change: -0.5, signal_seconds_p50: 180.0, decide_seconds_p95: 10.0 }
+        Targets { max_misses: 0, push_catch_failures: 0.95, push_catch_commits: 0.99, minutes_per_pull_change: -0.5, signal_seconds_p50: 180.0, decide_seconds_p95: 10.0, late_cost_minutes: None }
     }
 }
 
@@ -35,6 +39,7 @@ pub enum Unit {
     Count,
     Percent,
     Seconds,
+    Minutes,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -72,7 +77,17 @@ fn ratio(a: u64, b: u64) -> Option<f64> {
     (b > 0).then(|| a as f64 / b as f64)
 }
 
-fn rows(r: &Report, t: &Targets) -> Vec<Row> {
+/// Billed runner minutes plus late-discovery minutes per merged pull request:
+/// every failing push the push tier did not catch costs `late` more minutes.
+/// One number to minimize instead of minutes and catch rate pulling apart.
+pub fn cost_per_pull(r: &Report, late: f64) -> Option<f64> {
+    (r.merged_pulls > 0 && r.pr_commits > 0).then(|| {
+        let late_per_push = r.failing_commits.saturating_sub(r.push_failing_commits_caught) as f64 / r.pr_commits as f64;
+        r.minutes_per_pull_after + late * late_per_push * r.pushes_per_pull
+    })
+}
+
+fn rows(r: &Report, t: &Targets, late: Option<f64>) -> Vec<Row> {
     let decisions = r.pr_commits + r.main_commits + r.release_commits;
     let minutes = (r.minutes_per_pull_before > 0.0).then(|| r.minutes_per_pull_after / r.minutes_per_pull_before - 1.0);
     let signal = (r.signal_seconds_before_p50 > 0).then_some(r.signal_seconds_after_p50 as f64);
@@ -87,6 +102,7 @@ fn rows(r: &Report, t: &Targets) -> Vec<Row> {
         ("decide_seconds_p95", "Decide latency p95", Unit::Seconds, decide, t.decide_seconds_p95, "<", false),
     ]
     .into_iter()
+    .chain(late.map(|l| ("cost_per_pull", "Runner plus late-discovery minutes per merged pull request", Unit::Minutes, cost_per_pull(r, l), r.minutes_per_pull_before * (1.0 + t.minutes_per_pull_change), "<=", false)))
     .map(|(metric, label, unit, value, target, op, guardrail)| {
         let pass = value.map(|v| match op {
             "<=" => v <= target,
@@ -99,7 +115,7 @@ fn rows(r: &Report, t: &Targets) -> Vec<Row> {
 }
 
 pub fn score(r: &Report, t: &Targets) -> Scorecard {
-    let rows = rows(r, t);
+    let rows = rows(r, t, t.late_cost_minutes.or(r.late_cost_minutes));
     let misses = (r.misses.len() + r.main_misses.len()) as u64;
     Scorecard {
         guardrail_failed: rows.iter().any(|x| x.guardrail && x.pass == Some(false)),
@@ -119,6 +135,7 @@ fn fmt(unit: Unit, v: Option<f64>) -> String {
         (Unit::Percent, Some(v)) => format!("{:.1}%", v * 100.0),
         (Unit::Seconds, Some(v)) if v.abs() < 10.0 => format!("{v:.2} s"),
         (Unit::Seconds, Some(v)) => format!("{v:.0} s"),
+        (Unit::Minutes, Some(v)) => format!("{v:.1} min"),
     }
 }
 
@@ -169,9 +186,10 @@ pub struct CompareRow {
 }
 
 pub fn compare(old: &Report, new: &Report, t: &Targets) -> Vec<CompareRow> {
-    rows(old, t)
+    let late = t.late_cost_minutes.or(new.late_cost_minutes).or(old.late_cost_minutes);
+    rows(old, t, late)
         .into_iter()
-        .zip(rows(new, t))
+        .zip(rows(new, t, late))
         .map(|(a, b)| {
             let delta = a.value.zip(b.value).map(|(x, y)| y - x);
             let worse = delta.map(|d| if b.op == ">=" { d < 0.0 } else { d > 0.0 });
@@ -245,6 +263,26 @@ mod tests {
         let card = score(&report(GOOD), &t);
         assert_eq!(card.rows.iter().find(|r| r.metric == "minutes_per_pull_change").unwrap().pass, Some(false));
         assert!(!card.guardrail_failed);
+    }
+
+    #[test]
+    fn late_discoveries_cost_minutes_on_the_single_objective() {
+        // 20 failing commits of 90 pushes, 15 caught at push: 5 late, each costing 30 minutes,
+        // spread over 30 merged pull requests of 3 pushes each.
+        let mut r = report(GOOD);
+        r.push_failing_commits_caught = 15;
+        r.pushes_per_pull = 3.0;
+        let late = 30.0 * (5.0 / 90.0) * 3.0;
+        assert!((cost_per_pull(&r, 30.0).unwrap() - (40.0 + late)).abs() < 1e-9);
+        // The row appears only with a late cost, from the targets or the report.
+        assert!(score(&r, &Targets::default()).rows.iter().all(|x| x.metric != "cost_per_pull"));
+        r.late_cost_minutes = Some(30.0);
+        let row = score(&r, &Targets::default()).rows.into_iter().find(|x| x.metric == "cost_per_pull").unwrap();
+        assert!((row.value.unwrap() - (40.0 + late)).abs() < 1e-9);
+        // Compared with a report decided without a model, both sides use the same late cost.
+        let rows = compare(&report(GOOD), &r, &Targets::default());
+        let c = rows.iter().find(|x| x.metric == "cost_per_pull").unwrap();
+        assert_eq!(c.old, Some(40.0));
     }
 
     #[test]

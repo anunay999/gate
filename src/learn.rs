@@ -77,8 +77,12 @@ pub fn plan(cfg: &Config, report: &Report, promote_after: u64) -> Plan {
         v.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
         v.into_iter().take(5).map(|(k, n)| format!("{k} ({n})")).collect::<Vec<_>>().join(", ")
     };
-    if !report.fallbacks.is_empty() {
-        notes.push(format!("Import-map fallbacks widened these checks to their whole project: {}. Declare the import in `dynamicImports` or `generated` to narrow them", top(&report.fallbacks)));
+    let (reads, imports): (BTreeMap<String, u64>, BTreeMap<String, u64>) = report.fallbacks.iter().map(|(k, v)| (k.clone(), *v)).partition(|(k, _)| k.ends_with(" UNDECLARED_READ"));
+    if !imports.is_empty() {
+        notes.push(format!("Import-map fallbacks widened these checks to their whole project: {}. Declare the import in `dynamicImports` or `generated` to narrow them", top(&imports)));
+    }
+    if !reads.is_empty() {
+        notes.push(format!("Tests that read files they do not declare ran on every change to their project: {}. `gate diagnose` names each file and the `reads` entry that narrows it", top(&reads)));
     }
     if !report.unmapped_failing_jobs.is_empty() {
         notes.push(format!("Failing CI jobs no check claims: {}. Name them in a check's `ciJobs`, or in `ciIgnoreJobs`", top(&report.unmapped_failing_jobs)));

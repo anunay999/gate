@@ -243,7 +243,7 @@ fn save(dir: &Path, t: &Truth) {
 }
 
 fn replay(repo: &Path, t: &Truth) -> Report {
-    let opts = Options { workflow: "CI".into(), records_dir: None, threads: 2, limit: None, sample: None, export_rows: None };
+    let opts = Options { workflow: "CI".into(), records_dir: None, threads: 2, limit: None, sample: None, export_rows: None, tests: Default::default(), holdout_from: None };
     run(repo, &t.cfg, &t.runs, &t.jobs, &opts).unwrap()
 }
 

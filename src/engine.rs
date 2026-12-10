@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Setup files a test runner loads without any test importing them.
-const IMPLICIT_ENTRYPOINTS: [&str; 10] = [
+pub(crate) const IMPLICIT_ENTRYPOINTS: [&str; 11] = [
     "**/jest.config.*",
     "**/jest.setup.*",
     "**/vitest.config.*",
@@ -31,6 +31,8 @@ const IMPLICIT_ENTRYPOINTS: [&str; 10] = [
     "**/*preload*.{ts,js,mjs}",
     "**/test-setup.*",
     "**/setup{,-tests,Tests}.{ts,js,mjs}",
+    // Jest swaps these in for a mocked module or node package by location alone.
+    "**/__mocks__/**",
 ];
 
 #[derive(Debug, Clone)]
@@ -40,6 +42,8 @@ pub struct CheckFacts {
     pub hash: String,
     pub files: Option<Vec<String>>,
     pub files_total: Option<usize>,
+    /// With `files`: why each was selected.
+    pub file_reasons: Option<BTreeMap<String, Code>>,
     pub fallbacks: Vec<Fallback>,
     /// 0-100: how close the change is to the check's own code.
     pub proximity: u32,
@@ -205,6 +209,7 @@ impl Engine {
         let mut proximity = 0;
         let mut files = None;
         let mut files_total = None;
+        let mut file_reasons: Option<BTreeMap<String, Code>> = None;
 
         // The hashed input set: project kind hashes the whole scope; a mapped
         // check with a complete map hashes only what its tests can reach.
@@ -270,10 +275,7 @@ impl Engine {
             } else {
                 let mut all = real.clone();
                 all.extend(implicit.iter().cloned());
-                let opts = crate::imports::MapOptions {
-                    generated: Some(globset(&cfg.generated)?),
-                    dynamic: check.dynamic_imports.iter().map(|(k, v)| Ok((globset(&[k.clone()])?, globset(v)?))).collect::<Result<_>>()?,
-                };
+                let opts = crate::imports::MapOptions::for_check(cfg, check)?;
                 let map = self.importer.map(repo, tree, graph, &opts, &all)?;
                 if !map.unresolved.is_empty() {
                     fallbacks.push(Fallback { check: id.to_string(), code: "UNRESOLVED_IMPORT".into(), examples: map.unresolved.iter().take(3).cloned().collect(), count: map.unresolved.len() });
@@ -296,14 +298,28 @@ impl Engine {
                     data_scope.insert(check.project.clone());
                     data_scope.extend(check.also_projects.iter().cloned());
                     data_scope.extend(pkg_scope.keys().cloned());
-                    for f in &map.files {
+                    for f in map.files.iter().filter(|f| !map.read.contains(*f)) {
                         if let Some(o) = graph.owner(f) {
                             data_scope.insert(o.to_string());
                         }
                     }
                     hash_projects = pkg_scope.keys().cloned().collect();
                     hash_skip = Some(unaffected.clone());
-                    let mut hf: BTreeSet<String> = map.files.clone();
+                    // Tests that read files nobody declared may read anything in
+                    // the scope a project check reads: so do their hash and selection.
+                    let undeclared: BTreeSet<String> = map.undeclared_reads.iter().cloned().collect();
+                    let always: BTreeSet<String> = if undeclared.is_empty() {
+                        BTreeSet::new()
+                    } else if !map.entrypoints_reaching(&implicit, &undeclared).is_empty() {
+                        real.iter().cloned().collect()
+                    } else {
+                        map.entrypoints_reaching(&real, &undeclared)
+                    };
+                    if !always.is_empty() {
+                        fallbacks.push(Fallback { check: id.to_string(), code: "UNDECLARED_READ".into(), examples: map.undeclared_reads.iter().take(3).cloned().collect(), count: map.undeclared_reads.len() });
+                        hash_projects.extend(scope.iter().cloned());
+                    }
+                    let mut hf: BTreeSet<String> = map.files.union(&map.read).cloned().collect();
                     for p in &data_scope {
                         if let Some(list) = by_project.get(p.as_str()) {
                             hf.extend(list.iter().filter(|(path, _)| !is_code(path) && !unaffected.is_match(path.as_str())).map(|(path, _)| (*path).clone()));
@@ -321,7 +337,7 @@ impl Engine {
                                 continue;
                             }
                             let owner = owner.as_deref().unwrap_or("");
-                            if map.files.contains(path) {
+                            if map.files.contains(path) || map.read.contains(path) {
                                 targets.insert(path.clone());
                                 if entry_set.is_match(path) {
                                     test_files.push(path.clone());
@@ -335,6 +351,12 @@ impl Engine {
                                 unmapped.push(path.clone());
                             }
                         }
+                        // What a project check would see: a touched file in the scope.
+                        let in_scope: Vec<String> = touched
+                            .iter()
+                            .filter(|(p, o, _)| !is_inert(p) && !unaffected.is_match(p) && o.as_deref().is_some_and(|o| scope.contains(o) || data_scope.contains(o)))
+                            .map(|(p, _, _)| p.clone())
+                            .collect();
                         if !unmapped.is_empty() {
                             reason = Some(Reason::files(Code::UnmappedFileInScope, &unmapped));
                             proximity = 60;
@@ -347,8 +369,32 @@ impl Engine {
                                 reason = Some(Reason::files(Code::TestFileChanged, &test_files));
                             }
                             proximity = 100;
-                            if !via_setup && !selected.is_empty() && selected.len() < real.len() {
-                                files = Some(selected.into_iter().collect());
+                            let read_targets: BTreeSet<String> = targets.iter().filter(|t| map.read.contains(*t)).cloned().collect();
+                            let by_import = map.entrypoints_reaching(&real, &targets.difference(&read_targets).cloned().collect());
+                            let mut why: BTreeMap<String, Code> = BTreeMap::new();
+                            for t in &selected {
+                                let code = if test_files.contains(t) {
+                                    Code::TestFileChanged
+                                } else if by_import.contains(t) {
+                                    Code::TestImportsChangedFile
+                                } else {
+                                    Code::TestReadsChangedFile
+                                };
+                                why.insert(t.clone(), code);
+                            }
+                            for t in &always {
+                                why.entry(t.clone()).or_insert(Code::UndeclaredFileRead);
+                            }
+                            if !via_setup && why.len() < real.len() {
+                                files = Some(why.keys().cloned().collect());
+                                file_reasons = Some(why);
+                            }
+                        } else if !always.is_empty() && !in_scope.is_empty() {
+                            reason = Some(Reason::files(Code::UndeclaredFileRead, &in_scope).detail(format!("{} tests read files no `reads` entry names", always.len())));
+                            proximity = 60;
+                            if always.len() < real.len() {
+                                file_reasons = Some(always.iter().map(|t| (t.clone(), Code::UndeclaredFileRead)).collect());
+                                files = Some(always.into_iter().collect());
                             }
                         }
                     }
@@ -436,7 +482,7 @@ impl Engine {
             h.update(o.as_bytes());
             h.update(b"\n");
         }
-        Ok(CheckFacts { reason, hash: format!("{:x}", h.finalize()), files, files_total, fallbacks, proximity })
+        Ok(CheckFacts { reason, hash: format!("{:x}", h.finalize()), files, files_total, file_reasons, fallbacks, proximity })
     }
 }
 
@@ -448,6 +494,7 @@ pub fn decide(
     event: &str,
     lookups: &BTreeMap<String, Lookup>,
     history: &BTreeMap<String, Hist>,
+    evidence: Option<&crate::risk::Evidence>,
 ) -> Result<Record> {
     if tier == Tier::Deploy {
         bail!("the deploy tier (build and roll out the change set) is v1; v0 decides local, push, ready, main and release");
@@ -505,6 +552,7 @@ pub fn decide(
             reason,
             hash: f.hash.clone(),
             files_total: selected.as_ref().and(f.files_total),
+            file_reasons: selected.as_ref().and(f.file_reasons.clone()),
             files: selected,
             would_skip,
             est_seconds,
@@ -512,7 +560,7 @@ pub fn decide(
         };
         // Tier policy: a check is required from its `from` tier onward.
         if tier < check.from {
-            let score = crate::predict::rank_score(cfg, facts, id, hist, f);
+            let score = crate::predict::rank_score(cfg, facts, id, hist, f, evidence, billed_seconds(cfg, &item));
             deferred.push((score, item));
         } else {
             run.push(item);
@@ -524,17 +572,26 @@ pub fn decide(
     // the most expected failures; then the cheaper check, then the id.
     let cost = |i: &RunItem| billed_seconds(cfg, i).max(1);
     deferred.sort_by(|a, b| (b.0 as u64 * cost(&a.1)).cmp(&(a.0 as u64 * cost(&b.1))).then(cost(&a.1).cmp(&cost(&b.1))).then(a.1.check.cmp(&b.1.check)));
+    // With a calibrated model, the expected-cost rule: pull a check forward when
+    // P(it fails) x the cost of finding that only at ready exceeds what
+    // running it now bills. `pushMinutes` stays a hard cap; the count budget
+    // and `minScore` belong to the budget rule.
+    let late = if tier == Tier::Push { cfg.model.as_deref().and_then(|m| m.late_cost_seconds(cfg.ranking.late_cost_minutes)) } else { None };
     let mut budget = if tier == Tier::Push { cfg.ranking.push_budget } else { 0 };
     let mut seconds_left = cfg.ranking.push_minutes.map(|m| m * 60);
     for (score, mut item) in deferred {
         let cost = billed_seconds(cfg, &item);
         let fits = seconds_left.is_none_or(|s| cost <= s);
-        if budget > 0 && fits && score >= cfg.ranking.min_score && item.layer == Layer::Required {
-            budget -= 1;
+        let wanted = match late {
+            Some(late) => score as u64 * late > cost * 1000,
+            None => budget > 0 && score >= cfg.ranking.min_score * 10,
+        };
+        if wanted && fits && item.layer == Layer::Required {
+            budget = budget.saturating_sub(1);
             seconds_left = seconds_left.map(|s| s - cost);
             item.layer = Layer::Ranked;
             let mut r = Reason::new(Code::RankedHighRisk);
-            r.score = Some(score as f64 / 100.0);
+            r.score = Some(score as f64 / 1000.0);
             r.files = item.reason.files.clone();
             item.reason = r;
             run.push(item);
@@ -571,6 +628,7 @@ pub fn decide(
             changed_files: facts.changed.len(),
             lookups: used_lookups,
             history: used_history,
+            evidence: evidence.cloned(),
         },
         run,
         skipped,
@@ -580,7 +638,7 @@ pub fn decide(
 }
 
 /// Estimated runner seconds an item bills: each shard rounded up to the runner's billing unit.
-fn billed_seconds(cfg: &Config, item: &RunItem) -> u64 {
+pub fn billed_seconds(cfg: &Config, item: &RunItem) -> u64 {
     let unit = cfg.runners.get(&item.runner).map(|r| r.billing_unit_seconds.max(1)).unwrap_or(60);
     item.est_seconds.div_ceil(item.shards as u64).div_ceil(unit) * unit * item.shards as u64
 }

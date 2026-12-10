@@ -143,6 +143,81 @@ pub fn junit_files(root: &Path, paths: &[String]) -> Vec<std::path::PathBuf> {
     out
 }
 
+/// A file a mapped check's tests reach that reads files at run time and has
+/// no `reads` entry.
+#[derive(Debug, Clone, Default)]
+pub struct UndeclaredRead {
+    pub check: String,
+    pub project: String,
+    pub file: String,
+    /// Test files that reach it, which therefore run on every change to the project.
+    pub tests: usize,
+    /// A setup file the runner loads into every test reaches it: the whole suite runs.
+    pub via_setup: bool,
+    /// Paths it names that exist: a starting point for its entry.
+    pub suggest: Vec<String>,
+}
+
+/// Every undeclared reader of every mapped check at `rev`.
+pub fn undeclared_reads(repo: &crate::git::Repo, cfg: &Config, rev: &str) -> Result<Vec<UndeclaredRead>> {
+    let tree = repo.tree(rev)?;
+    let graph = crate::graph::Graph::build(repo, &tree, cfg)?;
+    let mut importer = crate::imports::Importer::new();
+    let mut out = Vec::new();
+    for (id, c) in cfg.checks.iter().filter(|(_, c)| c.kind == Kind::Mapped) {
+        let entry = crate::config::globset(&c.entrypoints)?;
+        let tests: Vec<String> = tree.files.keys().filter(|p| entry.is_match(p.as_str())).cloned().collect();
+        // Setup files the runner loads into every test, as the engine maps them.
+        let root = format!("{}/", graph.projects.get(&c.project).map(|p| p.root.as_str()).unwrap_or("\u{0}"));
+        let implicit_set = crate::config::globset(&crate::engine::IMPLICIT_ENTRYPOINTS.map(String::from))?;
+        let implicit: Vec<String> = tree.files.keys().filter(|p| p.starts_with(&root) && crate::imports::is_code(p) && implicit_set.is_match(p.as_str()) && !entry.is_match(p.as_str())).cloned().collect();
+        let all: Vec<String> = tests.iter().chain(&implicit).cloned().collect();
+        let map = importer.map(repo, &tree, &graph, &crate::imports::MapOptions::for_check(cfg, c)?, &all)?;
+        for file in &map.undeclared_reads {
+            let one = [file.clone()].into();
+            let every = !map.entrypoints_reaching(&implicit, &one).is_empty();
+            out.push(UndeclaredRead {
+                check: id.clone(),
+                project: c.project.clone(),
+                file: file.clone(),
+                via_setup: every,
+                tests: if every { tests.len() } else { map.entrypoints_reaching(&tests, &one).len() },
+                suggest: crate::imports::suggest_reads(repo, &tree, &graph, file)?,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Structure findings for undeclared readers, most tests first: those widen the most decisions.
+pub fn undeclared_findings(undeclared: &[UndeclaredRead]) -> Vec<Finding> {
+    let mut out = Vec::new();
+    let mut undeclared: Vec<&UndeclaredRead> = undeclared.iter().collect();
+    undeclared.sort_by(|a, b| b.tests.cmp(&a.tests).then(a.file.cmp(&b.file)));
+    for u in undeclared {
+        let globs = if u.suggest.is_empty() { String::new() } else { format!("\"{}\"", u.suggest.join("\", \"")) };
+        out.push(Finding {
+            kind: FindingKind::Structure,
+            check: Some(u.check.clone()),
+            file: Some(u.file.clone()),
+            test: None,
+            what: if u.via_setup {
+                format!("This file reads files at run time that no `reads` entry names, and a setup file loads it into every test, so all {} test files run on every change to {}", u.tests, u.project)
+            } else {
+                format!("This file reads files at run time that no `reads` entry names, so the {} test file{} reaching it run on every change to {}", u.tests, if u.tests == 1 { "" } else { "s" }, u.project)
+            },
+            evidence: if u.suggest.is_empty() { vec!["it names no path that exists in the repository".into()] } else { vec![format!("paths it names: {}", u.suggest.join(", "))] },
+            fix: format!(
+                "Add to check \"{}\" in ci.config.json: \"reads\": {{ \"{}\": [{globs}] }}, listing every repository path it reads (keep only the ones it does; [] when it reads only paths outside the repository)",
+                u.check, u.file
+            ),
+            needs_review: true,
+            probability: None,
+        });
+    }
+    out
+}
+
 pub struct Inputs<'a> {
     pub cfg: &'a Config,
     pub results: &'a [RunResult],
