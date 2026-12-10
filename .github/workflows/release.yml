@@ -1,9 +1,9 @@
 name: Release
 
-# Push a tag like v0.1.0 to build binaries and publish a GitHub release.
+# Push a tag like v0.1.0 (or 0.1.0) to build binaries and attach them to its release.
 on:
   push:
-    tags: ["v*"]
+    tags: ["v*", "[0-9]*"]
 
 permissions:
   contents: write
