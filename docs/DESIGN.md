@@ -145,6 +145,7 @@ The map may be imprecise in one direction only. These all widen the decision:
 | An import with a computed path, not declared in `dynamicImports` | `DYNAMIC_IMPORT` fallback: same |
 | A reached file reads files at run time, not declared in `reads` | Only the test files reaching it run on every change to the project (`UNDECLARED_FILE_READ`, fallback `UNDECLARED_READ`); the rest of the map stays precise. `gate diagnose` names the file and the entry to add |
 | An import of a build output (`generated`) | Depends on the whole project that owns the path |
+| An import of a build output listed in `generatedSources` | Depends on the files it is built from; if one of those patterns matches no file, on the whole project |
 | A non-code file changes where the tests' code lives | The whole suite runs (`UNMAPPED_FILE_IN_SCOPE`) |
 | No entrypoint matches | `NO_ENTRYPOINTS` fallback |
 
@@ -375,6 +376,7 @@ and the JSON is what gets hashed.
 | `rules` | `{paths, run, why}`; `run` is check ids, `all` or `none` |
 | `databases` | Name → schema and migration globs |
 | `generated` | Build outputs that are not committed |
+| `generatedSources` | Build output (a glob) -> the committed files it is built from, such as the bundler's entry and the build script |
 | `checks` | See below |
 | `runners` | Name → `{label, vcpu, usdPerMinute, billingUnitSeconds}`: the price table |
 | `ranking` | `{pushBudget, minScore, pushMinutes, lateCostMinutes}`; `lateCostMinutes` only with a schema-2 model |
