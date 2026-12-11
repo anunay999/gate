@@ -10,11 +10,59 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write;
 use std::path::Path;
 
+/// EWMA mean and variance (in ms and ms^2) for a single test file.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileTiming {
+    pub mean_ms: u64,
+    pub var_ms: u64,
+    pub samples: u32,
+}
+
+impl FileTiming {
+    const ALPHA: f64 = 0.3;
+
+    /// Update EWMA mean and variance with one observed duration in milliseconds.
+    /// Outliers above 5× the previous mean are clamped once `samples >= 3`.
+    pub fn update(&mut self, obs_ms: u64) {
+        if self.samples == 0 {
+            self.mean_ms = obs_ms;
+            self.var_ms = 0;
+            self.samples = 1;
+            return;
+        }
+        let clamped = if self.samples >= 3 && self.mean_ms > 0 {
+            obs_ms.min(self.mean_ms.saturating_mul(5))
+        } else {
+            obs_ms
+        };
+        let prev_mean = self.mean_ms as f64;
+        let prev_var = self.var_ms as f64;
+        let diff = clamped as f64 - prev_mean;
+        let new_mean = prev_mean + Self::ALPHA * diff;
+        let new_var = (1.0 - Self::ALPHA) * (prev_var + Self::ALPHA * diff * diff);
+        self.mean_ms = new_mean.max(0.0).round() as u64;
+        self.var_ms = new_var.clamp(0.0, u64::MAX as f64).round() as u64;
+        self.samples = self.samples.saturating_add(1);
+    }
+
+    pub fn std_dev_ms(&self) -> u64 {
+        (self.var_ms as f64).sqrt() as u64
+    }
+}
+
+/// Priority levels for fail-fast intra-shard ordering (Elsner et al. ISSTA 2021).
+pub const PRIORITY_TEST_CHANGED: u32 = 300;
+pub const PRIORITY_RECENT_FAILURE: u32 = 200;
+pub const PRIORITY_DIRECT_IMPORT: u32 = 100;
+
 /// suite -> test file -> seconds (millisecond precision, stored as integer ms).
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Timings {
     #[serde(default)]
     pub suites: BTreeMap<String, BTreeMap<String, u64>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub stats: BTreeMap<String, BTreeMap<String, FileTiming>>,
 }
 
 impl Timings {
@@ -33,7 +81,7 @@ impl Timings {
         Ok(())
     }
 
-    /// Fold one JUnit report into a suite's timings. Returns files seen.
+    /// Fold one JUnit report into a suite's timings via EWMA. Returns files seen.
     pub fn record_junit(&mut self, suite: &str, xml: &str) -> Result<usize> {
         let doc = roxmltree::Document::parse(xml).context("parsing JUnit XML")?;
         let mut per_file: BTreeMap<String, f64> = BTreeMap::new();
@@ -49,8 +97,15 @@ impl Timings {
         }
         let n = per_file.len();
         let target = self.suites.entry(suite.to_string()).or_default();
+        let stats_suite = self.stats.entry(suite.to_string()).or_default();
         for (file, secs) in per_file {
-            target.insert(file, (secs * 1000.0).round() as u64);
+            let obs_ms = (secs.max(0.0) * 1000.0).round() as u64;
+            let entry = stats_suite.entry(file.clone()).or_insert_with(|| match target.get(&file).copied() {
+                Some(prev_ms) => FileTiming { mean_ms: prev_ms, var_ms: 0, samples: 1 },
+                None => FileTiming::default(),
+            });
+            entry.update(obs_ms);
+            target.insert(file, entry.mean_ms);
         }
         Ok(n)
     }
@@ -92,12 +147,81 @@ pub fn plan(files: &[String], known: &BTreeMap<String, u64>, total: usize) -> Pl
     Plan { basis, shards, seconds: load.iter().map(|ms| *ms as f64 / 1000.0).collect() }
 }
 
+/// Variance-aware LPT sharding with fail-fast intra-shard ordering.
+///
+/// Files are assigned longest/highest-risk first using `weight = mean + std_dev`
+/// to the shard minimizing upper-confidence makespan `mu_shard + sqrt(var_sum)`.
+/// Within each shard, files are ordered for fastest time-to-first-failure:
+/// descending priority (`TEST_FILE_CHANGED` > recent failure > direct import),
+/// then ascending duration (shortest first), then alphabetical tie-break.
+pub fn plan_variance_aware(
+    files: &[String],
+    known: &BTreeMap<String, u64>,
+    stats: Option<&BTreeMap<String, FileTiming>>,
+    priorities: &HashMap<String, u32>,
+    total: usize,
+) -> Plan {
+    let total = total.max(1);
+    let file_mean = |f: &str| -> Option<u64> {
+        stats.and_then(|s| s.get(f)).map(|t| t.mean_ms).or_else(|| known.get(f).copied())
+    };
+    let mut durations: Vec<u64> = files.iter().filter_map(|f| file_mean(f)).collect();
+    durations.sort();
+    let basis = if durations.is_empty() { "count" } else { "time" };
+    let median = durations.get(durations.len() / 2).copied().unwrap_or(1000).max(1);
+
+    let mut weighted: Vec<(u64, u64, u64, &String)> = files
+        .iter()
+        .map(|f| {
+            let mean = file_mean(f).unwrap_or(median);
+            let var = stats.and_then(|s| s.get(f)).map(|t| t.var_ms).unwrap_or(0);
+            let std_dev = (var as f64).sqrt() as u64;
+            let weight = mean.saturating_add(std_dev);
+            (weight, mean, var, f)
+        })
+        .collect();
+    weighted.sort_by(|a, b| b.0.cmp(&a.0).then(a.3.cmp(b.3)));
+
+    let mut shards: Vec<Vec<String>> = vec![Vec::new(); total];
+    let mut load_mean: Vec<u64> = vec![0; total];
+    let mut load_var: Vec<f64> = vec![0.0; total];
+
+    for (_, mean, var, file) in weighted {
+        let best = (0..total)
+            .min_by(|&a, &b| {
+                let ucb_a = (load_mean[a].saturating_add(mean)) as f64 + (load_var[a] + var as f64).sqrt();
+                let ucb_b = (load_mean[b].saturating_add(mean)) as f64 + (load_var[b] + var as f64).sqrt();
+                ucb_a.total_cmp(&ucb_b).then(a.cmp(&b))
+            })
+            .unwrap();
+        load_mean[best] = load_mean[best].saturating_add(mean);
+        load_var[best] += var as f64;
+        shards[best].push(file.clone());
+    }
+
+    for s in &mut shards {
+        s.sort_by(|a, b| {
+            let pa = priorities.get(a).copied().unwrap_or(0);
+            let pb = priorities.get(b).copied().unwrap_or(0);
+            let da = file_mean(a).unwrap_or(median);
+            let db = file_mean(b).unwrap_or(median);
+            pb.cmp(&pa).then(da.cmp(&db)).then(a.cmp(b))
+        });
+    }
+
+    Plan {
+        basis,
+        shards,
+        seconds: load_mean.iter().map(|ms| *ms as f64 / 1000.0).collect(),
+    }
+}
+
 /// One observed run of a check, cut into the pieces shards could take apart.
 struct Execution {
     /// Seconds every shard pays again: checkout, install, build.
     setup: f64,
-    /// Seconds of each unit, scaled so they add up to the measured test time:
-    /// a job that runs files side by side reports more file seconds than wall seconds.
+    /// Seconds of each unit, scaled so they add up to the measured test time
+    /// and sorted descending once in `Execution::new`.
     units: Vec<f64>,
     /// The longest unit as measured: no shard finishes before it does.
     largest: f64,
@@ -108,25 +232,46 @@ impl Execution {
         let largest = units.iter().cloned().fold(0.0, f64::max);
         let sum: f64 = units.iter().sum();
         let scale = if sum > 0.0 { wall / sum } else { 1.0 };
-        Execution { setup, units: units.into_iter().map(|u| u * scale).collect(), largest }
+        let mut scaled: Vec<f64> = units.into_iter().map(|u| u * scale).collect();
+        scaled.sort_by(|a, b| b.total_cmp(a));
+        Execution { setup, units: scaled, largest }
     }
 
     /// Wall seconds of the busiest of `n` shards.
     fn wall(&self, n: usize) -> f64 {
         self.setup + busiest(&self.units, n).max(self.largest)
     }
+
+    /// Total billed runner seconds across all `n` shards, rounding each shard
+    /// up to `billing_unit` seconds.
+    fn billed_seconds(&self, n: usize, billing_unit: f64) -> f64 {
+        let unit = billing_unit.max(1.0);
+        let loads = shard_loads(&self.units, n);
+        let mut total = 0.0;
+        for (i, l) in loads.into_iter().enumerate() {
+            let work = if i == 0 { l.max(self.largest) } else { l };
+            let secs = self.setup + work;
+            if secs > 0.0 {
+                total += (secs / unit).ceil() * unit;
+            }
+        }
+        total
+    }
 }
 
-/// Seconds the busiest of `n` shards takes when the units are dealt longest first.
-fn busiest(units: &[f64], n: usize) -> f64 {
-    let mut sorted = units.to_vec();
-    sorted.sort_by(|a, b| b.total_cmp(a));
+/// Loads of each of `n` shards when pre-sorted descending `units` are dealt longest first.
+fn shard_loads(units: &[f64], n: usize) -> Vec<f64> {
     let mut load = vec![0f64; n.max(1)];
-    for u in sorted {
+    for &u in units {
         let i = (0..load.len()).min_by(|a, b| load[*a].total_cmp(&load[*b])).unwrap();
         load[i] += u;
     }
-    load.into_iter().fold(0.0, f64::max)
+    load
+}
+
+/// Seconds the busiest of `n` shards takes when pre-sorted descending `units` are dealt longest first.
+fn busiest(units: &[f64], n: usize) -> f64 {
+    shard_loads(units, n).into_iter().fold(0.0, f64::max)
 }
 
 fn percentile(v: &mut [f64], p: usize) -> f64 {
@@ -135,6 +280,82 @@ fn percentile(v: &mut [f64], p: usize) -> f64 {
     }
     v.sort_by(f64::total_cmp);
     v[(v.len() * p / 100).min(v.len() - 1)]
+}
+
+const RUNNER_WORDS: &[&str] = &[
+    "npm", "pnpm", "yarn", "bun", "bunx", "npx", "uv", "poetry", "hatch", "pipenv",
+    "cargo", "go", "python", "python3", "node", "sh", "bash", "run", "exec", "env",
+];
+
+/// Extract the primary action/script token from one command segment (e.g. `bun run lint` -> `lint`).
+fn command_part_token(part: &str) -> Option<String> {
+    let mut skip_next = false;
+    for raw in part.split_whitespace() {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if matches!(raw, "--filter" | "-p" | "--package" | "--cwd" | "-C" | "-c") {
+            skip_next = true;
+            continue;
+        }
+        if raw.starts_with('-') || raw.contains('=') {
+            continue;
+        }
+        let lower = raw.to_ascii_lowercase();
+        if RUNNER_WORDS.contains(&lower.as_str()) {
+            continue;
+        }
+        return Some(lower);
+    }
+    None
+}
+
+/// Match a GitHub Actions step against the check's command segments, supporting
+/// both unnamed `Run <cmd>` steps and human-named steps (e.g. `Lint`, `Run tsc`).
+fn step_matches_command(step_name: &str, parts: &[&str]) -> bool {
+    let trimmed = step_name.trim();
+    if trimmed.is_empty() || trimmed == "Set up job" || trimmed == "Complete job" || trimmed.starts_with("Post ") {
+        return false;
+    }
+    if parts.contains(&trimmed) {
+        return true;
+    }
+    if let Some(run) = trimmed.strip_prefix("Run ") {
+        let run_trimmed = run.trim();
+        if parts.contains(&run_trimmed) {
+            return true;
+        }
+        // Unnamed shell steps (`Run bun run build`) start with a runner/binary;
+        // do not fuzzy-match a different raw command.
+        if let Some(first) = run_trimmed.split_whitespace().next() {
+            if RUNNER_WORDS.contains(&first.to_ascii_lowercase().as_str()) {
+                return false;
+            }
+        }
+    }
+    let clean = trimmed.strip_prefix("Run ").unwrap_or(trimmed).to_ascii_lowercase();
+    let step_words: Vec<&str> = clean
+        .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | ',' | '/' | '·'))
+        .filter(|w| !w.is_empty())
+        .collect();
+    for part in parts {
+        let Some(tok) = command_part_token(part) else { continue };
+        if tok.len() < 3 {
+            continue;
+        }
+        if clean == tok {
+            return true;
+        }
+        if step_words.iter().any(|w| {
+            *w == tok
+                || (*w == "tests" && tok == "test")
+                || (*w == "test" && tok == "tests")
+        }) {
+            return true;
+        }
+    }
+    false
 }
 
 /// The runs of one check as executions. With per-file rows a run's test files are the
@@ -167,7 +388,7 @@ fn executions(cfg: &Config, id: &str, jobs: &[Job], tests: &HashMap<u64, JobTest
             let units: Vec<f64> = j
                 .steps
                 .iter()
-                .filter(|s| s.name.strip_prefix("Run ").is_some_and(|run| parts.contains(&run.trim())))
+                .filter(|s| step_matches_command(&s.name, &parts))
                 .filter_map(|s| Some((crate::actions::epoch(s.completed_at.as_deref()?)? - crate::actions::epoch(s.started_at.as_deref()?)?) as f64))
                 .collect();
             let sum = units.iter().sum::<f64>();
@@ -191,20 +412,26 @@ pub fn advise(cfg: &Config, id: &str, jobs: &[Job], tests: &HashMap<u64, JobTest
         let _ = writeln!(o, "{id}: no per-file rows, and no job step runs a part of its command, so nothing says how the work splits");
         return o;
     }
+    let billing_unit = cfg
+        .runners
+        .get(&cfg.checks[id].runner)
+        .map(|r| r.billing_unit_seconds.max(1))
+        .unwrap_or(60) as f64;
     let at = |n: usize| {
         let mut w: Vec<f64> = runs.iter().map(|r| r.wall(n)).collect();
-        (percentile(&mut w, 50), percentile(&mut w, 90))
+        let mut b: Vec<f64> = runs.iter().map(|r| r.billed_seconds(n, billing_unit)).collect();
+        (percentile(&mut w, 50), percentile(&mut w, 90), percentile(&mut b, 50))
     };
     let mut setup: Vec<f64> = runs.iter().map(|r| r.setup).collect();
     let mut largest: Vec<f64> = runs.iter().map(|r| r.setup + r.largest).collect();
     let setup = percentile(&mut setup, 50);
     let _ = writeln!(o, "## {id}\n\n{} runs, split by {basis}; setup p50 {setup:.0} s. Target: p90 under {target:.0} s.\n", runs.len());
     let _ = writeln!(o, "| Shards | p50 s | p90 s | Runner minutes vs one shard (p50) |\n| ---: | ---: | ---: | ---: |");
-    let (one, _) = at(1);
+    let (_, _, billed_one) = at(1);
     let mut pick = None;
     for n in 1..=max.max(1) {
-        let (p50, p90) = at(n);
-        let _ = writeln!(o, "| {n} | {p50:.0} | {p90:.0} | {:.2}x |", (one + (n - 1) as f64 * setup) / one.max(1.0));
+        let (p50, p90, billed_n) = at(n);
+        let _ = writeln!(o, "| {n} | {p50:.0} | {p90:.0} | {:.2}x |", billed_n / billed_one.max(1.0));
         if pick.is_none() && p90 < target {
             pick = Some(n);
         }
@@ -269,6 +496,24 @@ mod tests {
     }
 
     #[test]
+    fn advise_matches_named_steps_and_accounts_for_billing_unit_rounding() {
+        let jobs = [job(1, "Web: types", &[("Set up job", 10), ("Build deps", 20), ("Lint", 120), ("Typecheck (tsc)", 100)])];
+        // Default 60s billing unit: 1 shard = 250s -> 300s billed; 2 shards = 150s (180s) + 130s (180s) = 360s -> 1.20x.
+        let out_60 = advise(&cfg(), "web:types", &jobs, &HashMap::new(), 180.0, 2);
+        assert!(out_60.contains("| 1 | 250 | 250 | 1.00x |"), "{out_60}");
+        assert!(out_60.contains("| 2 | 150 | 150 | 1.20x |"), "{out_60}");
+
+        // With 1s per-second billing: 1 shard = 250s; 2 shards = 150 + 130 = 280s -> 1.12x.
+        let cfg_1s = Config::parse(r#"{
+            "schema": 1,
+            "runners": { "small": { "label": "ubuntu-latest", "vcpu": 2, "usdPerMinute": 0.008, "billingUnitSeconds": 1 } },
+            "checks": { "web:types": { "project": "web", "ciJobs": ["Web: types"], "command": "bun run lint && bun run tsc" } }
+        }"#).unwrap();
+        let out_1 = advise(&cfg_1s, "web:types", &jobs, &HashMap::new(), 180.0, 2);
+        assert!(out_1.contains("| 2 | 150 | 150 | 1.12x |"), "{out_1}");
+    }
+
+    #[test]
     fn no_shard_beats_the_longest_test_file() {
         // Files run side by side: 120 file seconds in a 60 s test step.
         let jobs = [job(1, "Web: types", &[("Set up job", 20), ("Run bun run lint", 60)])];
@@ -294,5 +539,78 @@ mod tests {
         assert_eq!(t.record_junit("suite", xml).unwrap(), 2);
         assert_eq!(t.suites["suite"]["tests/a.test.ts"], 2000);
         assert_eq!(t.suites["suite"]["tests/b.test.ts"], 3000);
+        assert_eq!(t.stats["suite"]["tests/a.test.ts"], FileTiming { mean_ms: 2000, var_ms: 0, samples: 1 });
+    }
+
+    #[test]
+    fn ewma_tracks_variance_and_clamps_outliers_after_three_samples() {
+        let xml = |secs: f64| format!(r#"<testsuite file="a.test.ts"><testcase name="x" time="{secs}"/></testsuite>"#);
+        let mut t = Timings::default();
+        // 3 steady 1000ms samples establish mean=1000, var=0, samples=3.
+        for _ in 0..3 {
+            t.record_junit("s", &xml(1.0)).unwrap();
+        }
+        let st = t.stats["s"]["a.test.ts"];
+        assert_eq!(st, FileTiming { mean_ms: 1000, var_ms: 0, samples: 3 });
+
+        // Massive 100s outlier is clamped to 5 * 1000 = 5000ms:
+        // mean = 1000 + 0.3 * 4000 = 2200; var = 0.7 * (0 + 0.3 * 4000^2) = 3_360_000.
+        t.record_junit("s", &xml(100.0)).unwrap();
+        let st = t.stats["s"]["a.test.ts"];
+        assert_eq!(st.samples, 4);
+        assert_eq!(st.mean_ms, 2200);
+        assert_eq!(st.var_ms, 3_360_000);
+        assert_eq!(t.suites["s"]["a.test.ts"], 2200);
+    }
+
+    #[test]
+    fn variance_aware_lpt_isolates_high_variance_file() {
+        let files: Vec<String> = ["noisy.test.ts", "det1.test.ts", "det2.test.ts"].into_iter().map(String::from).collect();
+        let known: BTreeMap<String, u64> = files.iter().map(|f| (f.clone(), 10_000)).collect();
+        let stats: BTreeMap<String, FileTiming> = [
+            ("noisy.test.ts".into(), FileTiming { mean_ms: 10_000, var_ms: 100_000_000, samples: 5 }), // std_dev = 10s
+            ("det1.test.ts".into(), FileTiming { mean_ms: 10_000, var_ms: 0, samples: 5 }),
+            ("det2.test.ts".into(), FileTiming { mean_ms: 10_000, var_ms: 0, samples: 5 }),
+        ]
+        .into();
+        let p = plan_variance_aware(&files, &known, Some(&stats), &HashMap::new(), 2);
+        // High-variance file (UCB 20s) stays alone on shard 0; the two deterministic 10s files pair on shard 1 (UCB 20s).
+        assert_eq!(p.shards[0], vec!["noisy.test.ts"]);
+        assert_eq!(p.shards[1], vec!["det1.test.ts", "det2.test.ts"]);
+    }
+
+    #[test]
+    fn fail_fast_intra_shard_ordering_runs_priority_then_shortest_first() {
+        let files: Vec<String> = ["slow_plain.test.ts", "fast_plain.test.ts", "direct.test.ts", "changed_slow.test.ts", "changed_fast.test.ts"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let known: BTreeMap<String, u64> = [
+            ("slow_plain.test.ts", 5000),
+            ("fast_plain.test.ts", 500),
+            ("direct.test.ts", 2000),
+            ("changed_slow.test.ts", 4000),
+            ("changed_fast.test.ts", 1000),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+        let priorities: HashMap<String, u32> = [
+            ("changed_slow.test.ts".into(), PRIORITY_TEST_CHANGED),
+            ("changed_fast.test.ts".into(), PRIORITY_TEST_CHANGED),
+            ("direct.test.ts".into(), PRIORITY_DIRECT_IMPORT),
+        ]
+        .into();
+        let p = plan_variance_aware(&files, &known, None, &priorities, 1);
+        assert_eq!(
+            p.shards[0],
+            vec![
+                "changed_fast.test.ts",
+                "changed_slow.test.ts",
+                "direct.test.ts",
+                "fast_plain.test.ts",
+                "slow_plain.test.ts",
+            ]
+        );
     }
 }

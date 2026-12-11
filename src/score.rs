@@ -92,9 +92,9 @@ fn rows(r: &Report, t: &Targets, late: Option<f64>) -> Vec<Row> {
     let minutes = (r.minutes_per_pull_before > 0.0).then(|| r.minutes_per_pull_after / r.minutes_per_pull_before - 1.0);
     let signal = (r.signal_seconds_before_p50 > 0).then_some(r.signal_seconds_after_p50 as f64);
     let decide = (decisions > 0).then_some(r.decide_ms_p95 as f64 / 1000.0);
-    let misses = (r.misses.len() + r.main_misses.len()) as f64;
+    let misses = (r.misses.len() + r.main_misses.len() + r.slice_misses.len()) as f64;
     [
-        ("misses", "Misses (pull requests and main)", Unit::Count, Some(misses), t.max_misses as f64, "<=", true),
+        ("misses", "Misses (pull requests, main, and slices)", Unit::Count, Some(misses), t.max_misses as f64, "<=", true),
         ("push_catch_failures", "Push tier catches failures", Unit::Percent, ratio(r.push_failures_caught, if r.push_failures > 0 { r.push_failures } else { r.failures }), t.push_catch_failures, ">=", false),
         ("push_catch_commits", "Push tier catches failing commits", Unit::Percent, ratio(r.push_failing_commits_caught, r.failing_commits), t.push_catch_commits, ">=", false),
         ("minutes_per_pull_change", "Runner minutes per merged pull request vs history", Unit::Percent, minutes, t.minutes_per_pull_change, "<=", false),
@@ -116,7 +116,7 @@ fn rows(r: &Report, t: &Targets, late: Option<f64>) -> Vec<Row> {
 
 pub fn score(r: &Report, t: &Targets) -> Scorecard {
     let rows = rows(r, t, t.late_cost_minutes.or(r.late_cost_minutes));
-    let misses = (r.misses.len() + r.main_misses.len()) as u64;
+    let misses = (r.misses.len() + r.main_misses.len() + r.slice_misses.len()) as u64;
     Scorecard {
         guardrail_failed: rows.iter().any(|x| x.guardrail && x.pass == Some(false)),
         rows,

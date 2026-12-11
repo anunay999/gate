@@ -1,20 +1,24 @@
 //! The file -> test map: the transitive imports of each test entrypoint, for
 //! suites the project graph cannot see into (integration, E2E).
 //!
-//! The map is allowed to be imprecise in one direction only. An import it
-//! cannot resolve, or a dynamic import whose target is not a literal, is
-//! reported so the caller falls back to the whole project.
+//! Uses fast single-pass tokenizing lexers for TS/JS, Python, and Go (zero
+//! regex compilation overhead, accurate handling of comments, regex literals,
+//! template literals, Python docstrings, line continuations, and `import type`),
+//! with fail-open semantics: any unresolved import or computed dynamic import
+//! widens to the project, never narrows.
 
 use crate::git::{Repo, Tree};
 use crate::graph::{normalize, Graph};
 use anyhow::Result;
-use regex::Regex;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use sha2::{Digest as _, Sha256};
+use std::cell::OnceCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::sync::{Arc, OnceLock, RwLock};
 
 const TS_EXT: [&str; 8] = ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"];
 const RESOLVE_EXT: [&str; 10] = ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "json", "d.ts"];
-/// Modules whose use means a file reads the file system (or starts a process
-/// that may) at run time, which no import edge shows.
+/// Modules whose runtime use means a file reads the file system (or starts a
+/// process that may) at run time, which no import edge shows.
 const FS_MODULES: [&str; 14] = [
     "fs", "node:fs", "fs/promises", "node:fs/promises", "fs-extra", "graceful-fs", "glob", "fast-glob", "globby", "tinyglobby", "dotenv",
     "child_process", "node:child_process", "execa",
@@ -28,17 +32,36 @@ pub fn ext(path: &str) -> &str {
 /// Files whose imports this module parses. Anything else is a non-code input.
 pub fn is_code(path: &str) -> bool {
     let e = ext(path);
-    TS_EXT.contains(&e) || e == "py"
+    TS_EXT.contains(&e) || e == "py" || e == "go"
 }
 
 #[derive(Debug, Clone, Default)]
-struct Parsed {
-    specs: Vec<String>,
+pub struct Parsed {
+    /// TS/JS runtime import specifiers (and `import type` when needed).
+    pub specs: Vec<String>,
+    /// TS/JS `import type` / `export type` specifiers (do NOT trigger runtime `FS_MODULES`).
+    pub type_specs: Vec<String>,
+    /// Named imports per specifier for barrel-file pruning (`spec -> imported names`; empty = star/default/side-effect).
+    pub named_imports: Vec<(String, Vec<String>)>,
+    /// Barrel re-exports: `exported_name -> (specifier, original_name)` when this file is a pure re-export barrel.
+    pub reexports: BTreeMap<String, (String, String)>,
+    /// True if the file contains only `export ... from ...` / comments (pure barrel).
+    pub is_pure_barrel: bool,
     /// Python only: (module, imported names) pairs.
-    py: Vec<(String, Vec<String>)>,
-    dynamic: bool,
+    pub py: Vec<(String, Vec<String>)>,
+    /// Go only: imported package paths.
+    pub go_imports: Vec<String>,
+    /// Go only: `//go:embed` globs relative to the file's directory.
+    pub go_embeds: Vec<String>,
+    pub dynamic: bool,
     /// Reads files or lists directories at run time.
-    reads: bool,
+    pub reads: bool,
+    /// Deterministic semantic content hash (comments, whitespace, Python docstrings stripped).
+    pub semantic_hash: String,
+    /// Top-level exported/defined symbol hashes (for opt-in HyRTS/NameRTS refinement).
+    pub symbol_hashes: BTreeMap<String, String>,
+    /// True when the file has top-level side effects / decorators / reflection that prevent safe symbol pruning.
+    pub symbol_unsafe: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -63,17 +86,32 @@ pub struct TestMap {
     pub read: BTreeSet<String>,
     /// Files that read the file system at run time and declare nothing they read.
     pub undeclared_reads: Vec<String>,
+    /// Files identified as pure re-export barrels (for fan-out diagnostics).
+    pub barrels: BTreeSet<String>,
+    /// Lazily cached reverse adjacency list (target -> importers) so repeated
+    /// `entrypoints_reaching` calls are O(reachable) instead of rebuilding every time.
+    reverse_cache: OnceCell<HashMap<String, Vec<String>>>,
 }
 
 impl TestMap {
+    fn reverse(&self) -> &HashMap<String, Vec<String>> {
+        self.reverse_cache.get_or_init(|| {
+            let mut rev: HashMap<String, Vec<String>> = HashMap::new();
+            for (from, tos) in &self.edges {
+                for to in tos {
+                    rev.entry(to.clone()).or_default().push(from.clone());
+                }
+            }
+            rev
+        })
+    }
+
     /// Entrypoints whose transitive imports include any of `targets`.
     pub fn entrypoints_reaching(&self, entrypoints: &[String], targets: &BTreeSet<String>) -> BTreeSet<String> {
-        let mut reverse: HashMap<&str, Vec<&str>> = HashMap::new();
-        for (from, tos) in &self.edges {
-            for to in tos {
-                reverse.entry(to.as_str()).or_default().push(from.as_str());
-            }
+        if targets.is_empty() || entrypoints.is_empty() {
+            return BTreeSet::new();
         }
+        let reverse = self.reverse();
         let mut seen: BTreeSet<&str> = BTreeSet::new();
         let mut stack: Vec<&str> = targets.iter().map(String::as_str).collect();
         while let Some(n) = stack.pop() {
@@ -81,15 +119,59 @@ impl TestMap {
                 continue;
             }
             if let Some(parents) = reverse.get(n) {
-                stack.extend(parents.iter().copied());
+                stack.extend(parents.iter().map(String::as_str));
             }
         }
         entrypoints.iter().filter(|e| seen.contains(e.as_str())).cloned().collect()
     }
+
+    /// Shortest import hop distance from each entrypoint to any target in `targets`.
+    /// Used for fail-fast intra-shard test ordering and `minGraphHops` ranking feature.
+    pub fn hop_distances(&self, targets: &BTreeSet<String>) -> HashMap<String, u32> {
+        let mut dist: HashMap<String, u32> = HashMap::new();
+        if targets.is_empty() {
+            return dist;
+        }
+        let reverse = self.reverse();
+        let mut q: VecDeque<(String, u32)> = VecDeque::new();
+        for t in targets {
+            dist.insert(t.clone(), 0);
+            q.push_back((t.clone(), 0));
+        }
+        while let Some((node, d)) = q.pop_front() {
+            if let Some(parents) = reverse.get(&node) {
+                for p in parents {
+                    if !dist.contains_key(p) {
+                        dist.insert(p.clone(), d + 1);
+                        q.push_back((p.clone(), d + 1));
+                    }
+                }
+            }
+        }
+        dist
+    }
+
+    /// High-fan-out barrel files reached by >= 80% of entrypoints in suites with >= 4 tests.
+    pub fn barrel_hotspots(&self, entrypoints: &[String]) -> Vec<(String, usize)> {
+        if entrypoints.len() < 4 {
+            return vec![];
+        }
+        let threshold = (entrypoints.len() * 4).div_ceil(5);
+        let mut out = Vec::new();
+        for b in &self.barrels {
+            let one = BTreeSet::from([b.clone()]);
+            let reached = self.entrypoints_reaching(entrypoints, &one).len();
+            if reached >= threshold {
+                out.push((b.clone(), reached));
+            }
+        }
+        out.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        out
+    }
 }
 
 /// What the config declares about imports the parser cannot follow.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct MapOptions {
     /// Build outputs that are not in git. Importing one depends on the whole
     /// project that owns the path, because its bundle can hold any of it.
@@ -98,31 +180,58 @@ pub struct MapOptions {
     pub dynamic: Vec<(globset::GlobSet, globset::GlobSet)>,
     /// Files that read other files at run time (a glob) -> the files they may read.
     pub reads: Vec<(globset::GlobSet, globset::GlobSet)>,
+    /// Enable symbol-aware barrel pruning for pure re-export barrels.
+    pub symbol_map: bool,
 }
 
 impl MapOptions {
     /// What a check's config declares, plus the config's build outputs.
     pub fn for_check(cfg: &crate::config::Config, check: &crate::config::Check) -> Result<MapOptions> {
-        let pairs = |m: &BTreeMap<String, Vec<String>>| m.iter().map(|(k, v)| Ok((crate::config::globset(std::slice::from_ref(k))?, crate::config::globset(v)?))).collect::<Result<Vec<_>>>();
-        Ok(MapOptions { generated: Some(crate::config::globset(&cfg.generated)?), dynamic: pairs(&check.dynamic_imports)?, reads: pairs(&check.reads)? })
+        let pairs = |m: &BTreeMap<String, Vec<String>>| {
+            m.iter()
+                .map(|(k, v)| Ok((crate::config::globset(std::slice::from_ref(k))?, crate::config::globset(v)?)))
+                .collect::<Result<Vec<_>>>()
+        };
+        Ok(MapOptions {
+            generated: Some(crate::config::globset(&cfg.generated)?),
+            dynamic: pairs(&check.dynamic_imports)?,
+            reads: pairs(&check.reads)?,
+            symbol_map: check.symbol_map,
+        })
+    }
+}
+
+/// Thread-safe shared cache of parsed blobs so parallel `replay` and `records`
+/// workers never re-parse the same blob OID across threads.
+#[derive(Default)]
+pub struct SharedParseCache {
+    parsed: RwLock<HashMap<String, Arc<Parsed>>>,
+}
+
+impl SharedParseCache {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+    pub fn get(&self, oid: &str) -> Option<Arc<Parsed>> {
+        self.parsed.read().ok()?.get(oid).cloned()
+    }
+    pub fn insert(&self, oid: String, parsed: Arc<Parsed>) {
+        if let Ok(mut w) = self.parsed.write() {
+            w.insert(oid, parsed);
+        }
     }
 }
 
 /// Parses and resolves imports. Parse results are cached by blob id, so the
-/// same file content is never parsed twice, across commits included.
+/// same file content is never parsed twice, across commits and threads included.
 pub struct Importer {
-    parsed: HashMap<String, Parsed>,
-    tsconfigs: HashMap<String, TsConfig>,
-    re_ts: Vec<Regex>,
-    re_ts_dynamic: Regex,
-    re_ts_template: Regex,
-    re_py: Regex,
-    re_py_dynamic: Regex,
-    re_ts_reads: Regex,
-    re_py_reads: Regex,
-    re_ts_ident_load: Regex,
-    re_ts_const: Regex,
-    re_ts_local_require: Regex,
+    parsed: HashMap<String, Arc<Parsed>>,
+    shared: Option<Arc<SharedParseCache>>,
+    /// Keyed by `(tree.oid, tsconfig_path)` so edits to parent `extends` files
+    /// never return stale cached `paths`.
+    tsconfigs: HashMap<(String, String), Arc<TsConfig>>,
+    /// Cached parsed `package.json` (`exports` and `imports`) keyed by blob OID.
+    pkg_manifests: HashMap<String, Arc<serde_json::Value>>,
 }
 
 impl Default for Importer {
@@ -133,166 +242,206 @@ impl Default for Importer {
 
 impl Importer {
     pub fn new() -> Importer {
-        let q = r#"['"`]([^'"`\n$]+)['"`]"#;
         Importer {
             parsed: HashMap::new(),
+            shared: None,
             tsconfigs: HashMap::new(),
-            re_ts: vec![
-                Regex::new(&format!(r"\bfrom\s*{q}")).unwrap(),
-                Regex::new(&format!(r"\bimport\s*{q}")).unwrap(),
-                Regex::new(&format!(r"\b(?:import|require|require\.resolve)\s*\(\s*{q}")).unwrap(),
-                Regex::new(&format!(r"\b(?:mock\.module|jest\.mock|vi\.mock|vi\.doMock|jest\.doMock|jest\.requireActual|vi\.importActual)\s*\(\s*{q}")).unwrap(),
-            ],
-            re_ts_dynamic: Regex::new(r"\b(?:import|require)\s*\(\s*[A-Za-z_$]").unwrap(),
-            re_ts_template: Regex::new(r"\b(?:import|require)\s*\(\s*`([^`$\n]*)\$\{").unwrap(),
-            re_py: Regex::new(r"(?m)^[ \t]*(?:from[ \t]+([.\w]+)[ \t]+import[ \t]+(\([^)]*\)|[^\n#]+)|import[ \t]+([^\n#]+))").unwrap(),
-            re_py_dynamic: Regex::new(r"\b(?:import_module|__import__)\s*\(\s*[A-Za-z_]").unwrap(),
-            re_ts_reads: Regex::new(r"\bimport\.meta\.glob\b|\bBun\.(?:file|Glob|spawn|spawnSync)\b|\bnew\s+Glob\s*\(|\bprocess\.cwd\s*\(").unwrap(),
-            re_py_reads: Regex::new(r"\bopen\s*\(|\.(?:read_text|read_bytes|iterdir|r?glob)\s*\(|\bos\.(?:listdir|walk|scandir)\s*\(|\bglob\.i?glob\s*\(|\bsubprocess\.").unwrap(),
-            re_ts_ident_load: Regex::new(r"\b(import|require|jest\.mock|vi\.mock|jest\.requireActual|vi\.importActual)\s*\(\s*([A-Za-z_$][\w$]*)\s*[,)]").unwrap(),
-            re_ts_const: Regex::new(r#"\bconst\s+([A-Za-z_$][\w$]*)\s*=\s*['"]([^'"\n$]+)['"]"#).unwrap(),
-            re_ts_local_require: Regex::new(r"\b(?:function\s+require\s*\(|(?:const|let|var)\s+require\s*=)").unwrap(),
+            pkg_manifests: HashMap::new(),
         }
     }
 
-    fn parse(&mut self, repo: &Repo, path: &str, oid: &str) -> Result<&Parsed> {
-        if !self.parsed.contains_key(oid) {
-            let text = String::from_utf8_lossy(&repo.blob(oid)?).to_string();
-            let mut p = Parsed::default();
-            if ext(path) == "py" {
-                for cap in self.re_py.captures_iter(&text) {
-                    if let Some(module) = cap.get(1) {
-                        let names = cap[2]
-                            .trim_matches(|c| c == '(' || c == ')')
-                            .split(',')
-                            .map(|n| n.split_whitespace().next().unwrap_or("").to_string())
-                            .filter(|n| !n.is_empty() && n != "*")
-                            .collect();
-                        p.py.push((module.as_str().to_string(), names));
-                    } else if let Some(list) = cap.get(3) {
-                        for m in list.as_str().split(',') {
-                            if let Some(name) = m.split_whitespace().next() {
-                                p.py.push((name.to_string(), vec![]));
-                            }
-                        }
-                    }
-                }
-                p.dynamic = self.re_py_dynamic.is_match(&text);
-                p.reads = self.re_py_reads.is_match(&text);
-            } else {
-                let text = strip_comments(&text);
-                let mut specs = BTreeSet::new();
-                for re in &self.re_ts {
-                    for cap in re.captures_iter(&text) {
-                        if !in_quotes(&text, cap.get(0).unwrap().start()) {
-                            specs.insert(cap[1].to_string());
-                        }
-                    }
-                }
-                // `require(PATH)` with `const PATH = "./x"` in the same file loads ./x.
-                // A file's own function named `require` loads nothing.
-                let consts: HashMap<&str, &str> = self.re_ts_const.captures_iter(&text).map(|c| (c.get(1).unwrap().as_str(), c.get(2).unwrap().as_str())).collect();
-                let local_require = self.re_ts_local_require.is_match(&text);
-                let mut resolved_calls: BTreeSet<usize> = BTreeSet::new();
-                for cap in self.re_ts_ident_load.captures_iter(&text) {
-                    let at = cap.get(0).unwrap().start();
-                    if let Some(lit) = consts.get(&cap[2]) {
-                        specs.insert(lit.to_string());
-                        resolved_calls.insert(at);
-                    }
-                }
-                p.dynamic = self
-                    .re_ts_dynamic
-                    .find_iter(&text)
-                    .any(|m| !resolved_calls.contains(&m.start()) && !(local_require && m.as_str().starts_with("require")) && !in_quotes(&text, m.start()));
-                p.reads = specs.iter().any(|s| FS_MODULES.contains(&s.as_str())) || self.re_ts_reads.is_match(&text);
-                // `import(\`./x?v=${n}\`)` always loads ./x; any other
-                // interpolated path is a computed import.
-                for cap in self.re_ts_template.captures_iter(&text) {
-                    match cap[1].split_once('?') {
-                        Some((path, _)) if !path.is_empty() => {
-                            specs.insert(path.to_string());
-                        }
-                        _ => p.dynamic = true,
-                    }
-                }
-                p.specs = specs.into_iter().collect();
+    pub fn with_shared(shared: Arc<SharedParseCache>) -> Importer {
+        Importer {
+            parsed: HashMap::new(),
+            shared: Some(shared),
+            tsconfigs: HashMap::new(),
+            pkg_manifests: HashMap::new(),
+        }
+    }
+
+    /// Return the deterministic semantic content hash of a code file (or its raw OID for non-code).
+    pub fn semantic_hash(&mut self, repo: &Repo, tree: &Tree, path: &str, oid: &str) -> Result<String> {
+        if !is_code(path) {
+            return Ok(oid.to_string());
+        }
+        let parsed = self.parse(repo, tree, path, oid)?;
+        if parsed.semantic_hash.is_empty() {
+            Ok(oid.to_string())
+        } else {
+            Ok(parsed.semantic_hash.clone())
+        }
+    }
+
+    pub fn parse(&mut self, repo: &Repo, tree: &Tree, path: &str, oid: &str) -> Result<Arc<Parsed>> {
+        if let Some(p) = self.parsed.get(oid) {
+            return Ok(Arc::clone(p));
+        }
+        if let Some(s) = &self.shared {
+            if let Some(p) = s.get(oid) {
+                self.parsed.insert(oid.to_string(), Arc::clone(&p));
+                return Ok(p);
             }
-            self.parsed.insert(oid.to_string(), p);
         }
-        Ok(&self.parsed[oid])
+        let bytes = repo.blob_in(tree, oid)?;
+        let text = String::from_utf8_lossy(&bytes);
+        let p = Arc::new(match ext(path) {
+            "py" => parse_python(&text),
+            "go" => parse_go(&text),
+            _ => parse_ts(&text),
+        });
+        if let Some(s) = &self.shared {
+            s.insert(oid.to_string(), Arc::clone(&p));
+        }
+        self.parsed.insert(oid.to_string(), Arc::clone(&p));
+        Ok(p)
     }
 
-    fn tsconfig(&mut self, repo: &Repo, tree: &Tree, file: &str) -> Result<TsConfig> {
+    fn load_pkg_json(&mut self, repo: &Repo, tree: &Tree, path: &str) -> Result<Option<Arc<serde_json::Value>>> {
+        let Some(oid) = tree.files.get(path) else {
+            return Ok(None);
+        };
+        if let Some(v) = self.pkg_manifests.get(oid) {
+            return Ok(Some(Arc::clone(v)));
+        }
+        let bytes = repo.blob_in(tree, oid)?;
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        let arc = Arc::new(v);
+        self.pkg_manifests.insert(oid.clone(), Arc::clone(&arc));
+        Ok(Some(arc))
+    }
+
+    fn tsconfig(&mut self, repo: &Repo, tree: &Tree, graph: &Graph, file: &str) -> Result<Arc<TsConfig>> {
         let mut dir = file.rsplit_once('/').map(|(d, _)| d).unwrap_or("").to_string();
         loop {
-            let candidate = if dir.is_empty() { "tsconfig.json".to_string() } else { format!("{dir}/tsconfig.json") };
-            if let Some(oid) = tree.files.get(&candidate) {
-                if let Some(c) = self.tsconfigs.get(oid) {
-                    return Ok(c.clone());
+            for name in ["tsconfig.json", "jsconfig.json"] {
+                let candidate = if dir.is_empty() { name.to_string() } else { format!("{dir}/{name}") };
+                if tree.files.contains_key(&candidate) {
+                    let key = (tree.oid.clone(), candidate.clone());
+                    if let Some(c) = self.tsconfigs.get(&key) {
+                        return Ok(Arc::clone(c));
+                    }
+                    let c = Arc::new(self.load_tsconfig(repo, tree, graph, &candidate, 0)?);
+                    self.tsconfigs.insert(key, Arc::clone(&c));
+                    return Ok(c);
                 }
-                let c = self.load_tsconfig(repo, tree, &candidate, 0)?;
-                self.tsconfigs.insert(oid.clone(), c.clone());
-                return Ok(c);
             }
             match dir.rsplit_once('/') {
                 Some((up, _)) => dir = up.to_string(),
                 None if !dir.is_empty() => dir.clear(),
-                None => return Ok(TsConfig::default()),
+                None => return Ok(Arc::new(TsConfig::default())),
             }
         }
     }
 
-    fn load_tsconfig(&mut self, repo: &Repo, tree: &Tree, path: &str, depth: u8) -> Result<TsConfig> {
-        let Some(oid) = tree.files.get(path) else { return Ok(TsConfig::default()) };
-        let text = strip_jsonc(&String::from_utf8_lossy(&repo.blob(oid)?));
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return Ok(TsConfig::default()) };
+    fn load_tsconfig(&mut self, repo: &Repo, tree: &Tree, graph: &Graph, path: &str, depth: u8) -> Result<TsConfig> {
+        let Some(oid) = tree.files.get(path) else {
+            return Ok(TsConfig::default());
+        };
+        let text = strip_jsonc(&String::from_utf8_lossy(&repo.blob_in(tree, oid)?));
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+            return Ok(TsConfig::default());
+        };
         let dir = path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
         let co = &v["compilerOptions"];
         let mut cfg = TsConfig::default();
-        if depth < 5 {
-            if let Some(parent) = v["extends"].as_str().filter(|e| e.starts_with('.')) {
-                let mut target = normalize(&format!("{dir}/{parent}")).unwrap_or_default();
-                if !target.ends_with(".json") {
-                    target.push_str(".json");
+        if depth < 6 {
+            let extends_list: Vec<&str> = match &v["extends"] {
+                serde_json::Value::String(s) => vec![s.as_str()],
+                serde_json::Value::Array(arr) => arr.iter().filter_map(|x| x.as_str()).collect(),
+                _ => vec![],
+            };
+            for ext_spec in extends_list {
+                let target = if ext_spec.starts_with('.') {
+                    let mut t = normalize(&format!("{dir}/{ext_spec}")).unwrap_or_default();
+                    if !t.ends_with(".json") && !tree.files.contains_key(&t) {
+                        t.push_str(".json");
+                    }
+                    Some(t)
+                } else if let Some(pkg) = graph.package_of_specifier(ext_spec) {
+                    // Package extends e.g. `"@repo/tsconfig/base.json"`
+                    let pkg_root = &graph.projects[pkg].root;
+                    let sub = ext_spec.strip_prefix(pkg).unwrap_or("").trim_start_matches('/');
+                    let mut t = if sub.is_empty() {
+                        if pkg_root.is_empty() { "tsconfig.json".into() } else { format!("{pkg_root}/tsconfig.json") }
+                    } else if pkg_root.is_empty() {
+                        sub.to_string()
+                    } else {
+                        format!("{pkg_root}/{sub}")
+                    };
+                    if !t.ends_with(".json") && !tree.files.contains_key(&t) {
+                        t.push_str(".json");
+                    }
+                    Some(t)
+                } else {
+                    None
+                };
+                if let Some(t) = target {
+                    let parent_cfg = self.load_tsconfig(repo, tree, graph, &t, depth + 1)?;
+                    if parent_cfg.base.is_some() {
+                        cfg.base = parent_cfg.base;
+                    }
+                    if !parent_cfg.paths.is_empty() {
+                        cfg.paths = parent_cfg.paths;
+                    }
                 }
-                cfg = self.load_tsconfig(repo, tree, &target, depth + 1)?;
             }
         }
-        let base_url = co["baseUrl"].as_str().and_then(|b| normalize(&format!("{dir}/{b}")));
+        let expand_dir = |s: &str| -> String {
+            if s.contains("${configDir}") {
+                s.replace("${configDir}", if dir.is_empty() { "." } else { dir })
+            } else if dir.is_empty() {
+                s.to_string()
+            } else {
+                format!("{dir}/{s}")
+            }
+        };
+        let base_url = co["baseUrl"].as_str().and_then(|b| normalize(&expand_dir(b)));
         if base_url.is_some() {
             cfg.base = base_url.clone();
         }
         if let Some(paths) = co["paths"].as_object() {
-            let anchor = base_url.unwrap_or_else(|| dir.to_string());
-            cfg.paths = paths
-                .iter()
-                .map(|(pattern, targets)| {
-                    let (pre, suf) = pattern.split_once('*').unwrap_or((pattern.as_str(), "\u{0}"));
-                    let targets = targets
-                        .as_array()
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(|t| t.as_str())
-                                .filter_map(|t| normalize(&format!("{anchor}/{t}")))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    (pre.to_string(), suf.to_string(), targets)
-                })
-                .collect();
+            let anchor = base_url.or_else(|| cfg.base.clone()).unwrap_or_else(|| dir.to_string());
+            let mut merged: BTreeMap<(String, String), Vec<String>> =
+                cfg.paths.into_iter().map(|(pre, suf, t)| ((pre, suf), t)).collect();
+            for (pattern, targets) in paths {
+                let (pre, suf) = pattern.split_once('*').unwrap_or((pattern.as_str(), "\u{0}"));
+                let resolved_targets: Vec<String> = targets
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|t| t.as_str())
+                            .filter_map(|t| {
+                                if t.contains("${configDir}") {
+                                    normalize(&t.replace("${configDir}", if dir.is_empty() { "." } else { dir }))
+                                } else if anchor.is_empty() {
+                                    normalize(t)
+                                } else {
+                                    normalize(&format!("{anchor}/{t}"))
+                                }
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                merged.insert((pre.to_string(), suf.to_string()), resolved_targets);
+            }
+            cfg.paths = merged.into_iter().map(|((pre, suf), t)| (pre, suf, t)).collect();
         }
         Ok(cfg)
     }
 
-    fn file_candidate(tree: &Tree, p: &str) -> Option<String> {
+    /// Resolve a repo-relative path stem against `tree.files` using a single reusable
+    /// scratch buffer (avoids up to 23 heap allocations per import).
+    fn file_candidate(tree: &Tree, p: &str, buf: &mut String) -> Option<String> {
         if tree.files.contains_key(p) {
             return Some(p.to_string());
         }
         for e in RESOLVE_EXT {
-            let c = format!("{p}.{e}");
-            if tree.files.contains_key(&c) {
-                return Some(c);
+            buf.clear();
+            buf.push_str(p);
+            buf.push('.');
+            buf.push_str(e);
+            if tree.files.contains_key(buf.as_str()) {
+                return Some(buf.clone());
             }
         }
         // `./x.js` written for ESM, resolved to `./x.ts` by the compiler.
@@ -305,33 +454,152 @@ impl Importer {
                 _ => &[],
             };
             for s in swaps {
-                let c = format!("{stem}.{s}");
-                if tree.files.contains_key(&c) {
-                    return Some(c);
+                buf.clear();
+                buf.push_str(stem);
+                buf.push('.');
+                buf.push_str(s);
+                if tree.files.contains_key(buf.as_str()) {
+                    return Some(buf.clone());
                 }
             }
         }
         for e in RESOLVE_EXT {
-            let c = format!("{p}/index.{e}");
-            if tree.files.contains_key(&c) {
-                return Some(c);
+            buf.clear();
+            buf.push_str(p);
+            buf.push_str("/index.");
+            buf.push_str(e);
+            if tree.files.contains_key(buf.as_str()) {
+                return Some(buf.clone());
             }
         }
         None
     }
 
+    /// Resolve Node `package.json#imports` (`#subpath`) from the nearest enclosing `package.json`.
+    fn resolve_pkg_subpath_import(
+        &mut self,
+        repo: &Repo,
+        tree: &Tree,
+        file: &str,
+        spec: &str,
+        buf: &mut String,
+    ) -> Result<std::result::Result<Option<String>, ()>> {
+        let mut dir = file.rsplit_once('/').map(|(d, _)| d).unwrap_or("").to_string();
+        loop {
+            let pkg_path = if dir.is_empty() { "package.json".to_string() } else { format!("{dir}/package.json") };
+            if let Some(v) = self.load_pkg_json(repo, tree, &pkg_path)? {
+                if let Some(imports) = v.get("imports").and_then(|x| x.as_object()) {
+                    if let Some(target) = match_export_map(imports, spec) {
+                        if let Some(rel) = target.strip_prefix("./").or_else(|| target.strip_prefix('.')) {
+                            let full = if dir.is_empty() {
+                                normalize(rel)
+                            } else {
+                                normalize(&format!("{dir}/{rel}"))
+                            };
+                            if let Some(f) = full.and_then(|p| Self::file_candidate(tree, &p, buf)) {
+                                return Ok(Ok(Some(f)));
+                            }
+                            return Ok(Err(()));
+                        }
+                        // Mapped to an external package name.
+                        return Ok(Ok(None));
+                    }
+                }
+                // Found enclosing package.json without matching `#imports`: fail open!
+                return Ok(Err(()));
+            }
+            match dir.rsplit_once('/') {
+                Some((up, _)) => dir = up.to_string(),
+                None if !dir.is_empty() => dir.clear(),
+                None => return Ok(Err(())),
+            }
+        }
+    }
+
+    /// Try to resolve a workspace package import (`@org/ui/button`) through its
+    /// `package.json#exports` to an exact source file in `tree.files`. Returns
+    /// `None` if no source file exists (caller falls back to coarse `pkg:<name>`).
+    fn resolve_workspace_export(
+        &mut self,
+        repo: &Repo,
+        tree: &Tree,
+        pkg_root: &str,
+        subpath: &str,
+        buf: &mut String,
+    ) -> Result<Option<String>> {
+        let pkg_path = if pkg_root.is_empty() { "package.json".to_string() } else { format!("{pkg_root}/package.json") };
+        let Some(v) = self.load_pkg_json(repo, tree, &pkg_path)? else {
+            return Ok(None);
+        };
+        let key = if subpath.is_empty() { ".".to_string() } else { format!("./{subpath}") };
+        let candidate_target = if let Some(exports) = v.get("exports") {
+            match exports {
+                serde_json::Value::String(s) if key == "." => Some(s.clone()),
+                serde_json::Value::Object(map) => {
+                    if map.keys().any(|k| k.starts_with('.')) {
+                        match_export_map(map, &key)
+                    } else if key == "." {
+                        extract_condition_target(exports)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        } else if key == "." {
+            v.get("source")
+                .or_else(|| v.get("module"))
+                .or_else(|| v.get("main"))
+                .and_then(|x| x.as_str())
+                .map(str::to_string)
+        } else {
+            None
+        };
+        if let Some(t) = candidate_target {
+            let rel = t.trim_start_matches("./");
+            let joined = if pkg_root.is_empty() { rel.to_string() } else { format!("{pkg_root}/{rel}") };
+            if let Some(norm) = normalize(&joined) {
+                if let Some(hit) = Self::file_candidate(tree, &norm, buf) {
+                    return Ok(Some(hit));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// Some(node) when resolved, None when external, Err(()) when it should
     /// have resolved inside the repo and did not.
-    fn resolve_ts(&mut self, repo: &Repo, tree: &Tree, graph: &Graph, opts: &MapOptions, file: &str, spec: &str) -> Result<std::result::Result<Option<String>, ()>> {
+    fn resolve_ts(
+        &mut self,
+        repo: &Repo,
+        tree: &Tree,
+        graph: &Graph,
+        opts: &MapOptions,
+        file: &str,
+        spec: &str,
+        tsconfig: &TsConfig,
+        buf: &mut String,
+    ) -> Result<std::result::Result<Option<String>, ()>> {
+        // Handle Node subpath `#imports` BEFORE stripping `#` query/fragment.
+        if spec.starts_with('#') {
+            return self.resolve_pkg_subpath_import(repo, tree, file, spec, buf);
+        }
         let spec = spec.split(['?', '#']).next().unwrap_or(spec);
         if spec.starts_with('.') {
             let dir = file.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-            // Relative to the file; or to the project root, for code a test
-            // hands to a child process started there.
             let root = graph.owner(file).and_then(|o| graph.projects.get(o)).map(|p| p.root.as_str()).unwrap_or("");
-            let candidates: Vec<String> = [dir, root].iter().filter_map(|d| normalize(&format!("{d}/{spec}"))).collect();
+            let candidates: Vec<String> = [dir, root]
+                .iter()
+                .filter_map(|d| {
+                    if d.is_empty() {
+                        normalize(spec)
+                    } else {
+                        normalize(&format!("{d}/{spec}"))
+                    }
+                })
+                .collect();
             for p in &candidates {
-                if let Some(hit) = Self::file_candidate(tree, p) {
+                if let Some(hit) = Self::file_candidate(tree, p, buf) {
                     return Ok(Ok(Some(hit)));
                 }
             }
@@ -344,11 +612,10 @@ impl Importer {
             }
             return Ok(Err(()));
         }
-        if spec.starts_with("node:") || spec.starts_with("bun:") || spec.starts_with("http") {
+        if spec.starts_with("node:") || spec.starts_with("bun:") || spec.starts_with("http://") || spec.starts_with("https://") || spec.starts_with("data:") {
             return Ok(Ok(None));
         }
-        let cfg = self.tsconfig(repo, tree, file)?;
-        for (pre, suf, targets) in &cfg.paths {
+        for (pre, suf, targets) in &tsconfig.paths {
             let matched = if suf == "\u{0}" {
                 (spec == pre).then_some("")
             } else if spec.len() >= pre.len() + suf.len() && spec.starts_with(pre.as_str()) && spec.ends_with(suf.as_str()) {
@@ -358,7 +625,7 @@ impl Importer {
             };
             let Some(star) = matched else { continue };
             for t in targets {
-                if let Some(hit) = Self::file_candidate(tree, &t.replace('*', star)) {
+                if let Some(hit) = Self::file_candidate(tree, &t.replace('*', star), buf) {
                     return Ok(Ok(Some(hit)));
                 }
             }
@@ -368,10 +635,21 @@ impl Importer {
             }
         }
         if let Some(pkg) = graph.package_of_specifier(spec) {
+            let pkg_root = graph.projects[pkg].root.clone();
+            let sub = spec.strip_prefix(pkg).unwrap_or("").trim_start_matches('/');
+            // Prefer exact source resolution through `package.json#exports` when
+            // `symbol_map` is enabled (preserves conservative `pkg:<name>` default
+            // when `unaffectedBy` or built artifacts apply).
+            if opts.symbol_map {
+                if let Some(hit) = self.resolve_workspace_export(repo, tree, &pkg_root, sub, buf)? {
+                    return Ok(Ok(Some(hit)));
+                }
+            }
             return Ok(Ok(Some(format!("pkg:{pkg}"))));
         }
-        if let Some(base) = &cfg.base {
-            if let Some(hit) = Self::file_candidate(tree, &format!("{base}/{spec}")) {
+        if let Some(base) = &tsconfig.base {
+            let joined = if base.is_empty() { spec.to_string() } else { format!("{base}/{spec}") };
+            if let Some(hit) = Self::file_candidate(tree, &joined, buf) {
                 return Ok(Ok(Some(hit)));
             }
         }
@@ -399,9 +677,14 @@ impl Importer {
         };
         for root in &search {
             let top = rest.split('.').next().unwrap_or("");
+            let ns_prefix = if root.is_empty() {
+                format!("{top}/")
+            } else {
+                format!("{root}/{top}/")
+            };
             let is_local = top.is_empty()
                 || Self::py_module(tree, root, top).is_some()
-                || tree.files.range(format!("{root}/{top}/")..).next().is_some_and(|(k, _)| k.starts_with(&format!("{root}/{top}/")));
+                || tree.files.range(ns_prefix.clone()..).next().is_some_and(|(k, _)| k.starts_with(&ns_prefix));
             if !is_local {
                 continue;
             }
@@ -435,18 +718,35 @@ impl Importer {
         Ok(out)
     }
 
-    /// A declared reader gets an edge to every file it may read, as a leaf. A
-    /// reader that declares nothing is listed: its tests are always selected.
+    /// A declared reader gets edges to every file matched by ALL matching `reads`
+    /// rules (union, not first-only). An undeclared reader is recorded for fail-open.
     fn declare_reads(tree: &Tree, opts: &MapOptions, file: &str, reads: bool, deps: &mut BTreeSet<String>, m: &mut TestMap) {
-        match opts.reads.iter().find(|(who, _)| who.is_match(file)).map(|(_, t)| t) {
-            Some(targets) => {
+        let mut matched_any = false;
+        for (who, targets) in &opts.reads {
+            if who.is_match(file) {
+                matched_any = true;
                 for p in tree.files.keys().filter(|p| targets.is_match(p.as_str()) && p.as_str() != file) {
                     deps.insert(format!("read:{p}"));
                     m.read.insert(p.clone());
                 }
             }
-            None if reads => m.undeclared_reads.push(file.to_string()),
-            None => {}
+        }
+        if !matched_any && reads {
+            m.undeclared_reads.push(file.to_string());
+        }
+    }
+
+    /// Apply ALL matching `dynamicImports` rules for a file (union, not first-only).
+    fn declare_dynamic(tree: &Tree, opts: &MapOptions, file: &str, deps: &mut BTreeSet<String>, m: &mut TestMap) {
+        let mut matched_any = false;
+        for (who, targets) in &opts.dynamic {
+            if who.is_match(file) {
+                matched_any = true;
+                deps.extend(tree.files.keys().filter(|p| targets.is_match(p.as_str())).cloned());
+            }
+        }
+        if !matched_any {
+            m.dynamic.push(file.to_string());
         }
     }
 
@@ -454,13 +754,20 @@ impl Importer {
     pub fn map(&mut self, repo: &Repo, tree: &Tree, graph: &Graph, opts: &MapOptions, entrypoints: &[String]) -> Result<TestMap> {
         let mut m = TestMap::default();
         let mut stack: Vec<String> = entrypoints.to_vec();
+        let mut buf = String::with_capacity(128);
+        // Track requested symbols per barrel file when `opts.symbol_map` is enabled.
+        let mut barrel_requests: HashMap<String, Option<BTreeSet<String>>> = HashMap::new();
+
         while let Some(file) = stack.pop() {
             if !m.files.insert(file.clone()) {
                 continue;
             }
-            let Some(oid) = tree.files.get(&file) else { continue };
+            let Some(oid) = tree.files.get(&file) else {
+                continue;
+            };
             let mut deps: BTreeSet<String> = BTreeSet::new();
-            if ext(&file) == "py" {
+            let file_ext = ext(&file);
+            if file_ext == "py" {
                 // conftest.py of every directory above the file is loaded by pytest.
                 let mut dir = file.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
                 loop {
@@ -474,14 +781,32 @@ impl Importer {
                         None => break,
                     }
                 }
-                let parsed = self.parse(repo, &file, oid)?.clone();
+                let parsed = self.parse(repo, tree, &file, oid)?;
+                // Include roots of the file's owning project AND all its transitive
+                // workspace dependencies so cross-package Python monorepo imports resolve!
                 let mut roots: Vec<String> = Vec::new();
-                if let Some(p) = graph.owner(&file).and_then(|o| graph.projects.get(o)) {
-                    roots.extend(p.python_roots.iter().cloned());
-                    roots.push(p.root.clone());
-                    roots.push(format!("{}/src", p.root));
+                let mut seen_roots: BTreeSet<String> = BTreeSet::new();
+                let mut push_root = |r: String| {
+                    if seen_roots.insert(r.clone()) {
+                        roots.push(r);
+                    }
+                };
+                if let Some(owner_name) = graph.owner(&file) {
+                    for proj_name in graph.closure(owner_name) {
+                        if let Some(p) = graph.projects.get(&proj_name) {
+                            for pr in &p.python_roots {
+                                push_root(pr.clone());
+                            }
+                            push_root(p.root.clone());
+                            if p.root.is_empty() {
+                                push_root("src".to_string());
+                            } else {
+                                push_root(format!("{}/src", p.root));
+                            }
+                        }
+                    }
                 }
-                roots.push(String::new());
+                push_root(String::new());
                 for (module, names) in &parsed.py {
                     match Self::resolve_py(tree, &roots, &file, module, names) {
                         Ok(files) => deps.extend(files),
@@ -489,14 +814,100 @@ impl Importer {
                     }
                 }
                 if parsed.dynamic {
-                    m.dynamic.push(file.clone());
+                    Self::declare_dynamic(tree, opts, &file, &mut deps, &mut m);
                 }
                 Self::declare_reads(tree, opts, &file, parsed.reads, &mut deps, &mut m);
-            } else if TS_EXT.contains(&ext(&file)) {
-                let parsed = self.parse(repo, &file, oid)?.clone();
-                for spec in &parsed.specs {
-                    match self.resolve_ts(repo, tree, graph, opts, &file, spec)? {
+            } else if file_ext == "go" {
+                let parsed = self.parse(repo, tree, &file, oid)?;
+                // Go files in the same directory share one package.
+                let dir = file.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+                let prefix = if dir.is_empty() { String::new() } else { format!("{dir}/") };
+                for p in tree.files.range(prefix.clone()..).take_while(|(k, _)| k.starts_with(&prefix)).map(|(k, _)| k) {
+                    let rest = &p[prefix.len()..];
+                    if !rest.contains('/') && rest.ends_with(".go") && !rest.ends_with("_test.go") && p != &file {
+                        deps.insert(p.clone());
+                    }
+                }
+                for imp in &parsed.go_imports {
+                    for (mod_path, proj_name) in &graph.go_modules {
+                        if imp == mod_path || imp.starts_with(&format!("{mod_path}/")) {
+                            let sub = imp.strip_prefix(mod_path).unwrap_or("").trim_start_matches('/');
+                            let pkg_root = &graph.projects[proj_name].root;
+                            let target_dir = match (pkg_root.is_empty(), sub.is_empty()) {
+                                (true, true) => String::new(),
+                                (true, false) => sub.to_string(),
+                                (false, true) => pkg_root.clone(),
+                                (false, false) => format!("{pkg_root}/{sub}"),
+                            };
+                            let tp = if target_dir.is_empty() { String::new() } else { format!("{target_dir}/") };
+                            for p in tree.files.range(tp.clone()..).take_while(|(k, _)| k.starts_with(&tp)).map(|(k, _)| k) {
+                                let rest = &p[tp.len()..];
+                                if !rest.contains('/') && rest.ends_with(".go") && !rest.ends_with("_test.go") {
+                                    deps.insert(p.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                for embed in &parsed.go_embeds {
+                    let pat = if dir.is_empty() { embed.clone() } else { format!("{dir}/{embed}") };
+                    if let Ok(gs) = crate::config::globset(&[pat.clone(), format!("{pat}/**")]) {
+                        for p in tree.files.keys().filter(|p| gs.is_match(p.as_str())) {
+                            deps.insert(format!("read:{p}"));
+                            m.read.insert(p.clone());
+                        }
+                    }
+                }
+            } else if TS_EXT.contains(&file_ext) {
+                let parsed = self.parse(repo, tree, &file, oid)?;
+                if parsed.is_pure_barrel && !parsed.reexports.is_empty() {
+                    m.barrels.insert(file.clone());
+                }
+                let tsconfig = self.tsconfig(repo, tree, graph, &file)?;
+
+                // Barrel-file symbol pruning (opt-in via `symbol_map: true`):
+                // If this file is a pure re-export barrel and every importer requested
+                // specific named symbols that exist in `parsed.reexports`, follow only
+                // the re-export specs for those symbols (fail open on star/wildcard).
+                let pruned_specs: Option<BTreeSet<String>> = if opts.symbol_map && parsed.is_pure_barrel && !parsed.reexports.is_empty() {
+                    match barrel_requests.get(&file) {
+                        Some(Some(req_names)) if !req_names.is_empty() && req_names.iter().all(|n| parsed.reexports.contains_key(n)) => {
+                            let mut subset = BTreeSet::new();
+                            for name in req_names {
+                                if let Some((spec, _)) = parsed.reexports.get(name) {
+                                    subset.insert(spec.clone());
+                                }
+                            }
+                            Some(subset)
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+
+                let all_specs: Vec<&str> = match &pruned_specs {
+                    Some(sub) => sub.iter().map(String::as_str).collect(),
+                    None => parsed.specs.iter().chain(&parsed.type_specs).map(String::as_str).collect(),
+                };
+                for spec in all_specs {
+                    match self.resolve_ts(repo, tree, graph, opts, &file, spec, &tsconfig, &mut buf)? {
                         Ok(Some(node)) => {
+                            if opts.symbol_map && !node.starts_with("pkg:") {
+                                // Record which named symbols `file` imported from `node`.
+                                let names_for_spec: Vec<&String> = parsed
+                                    .named_imports
+                                    .iter()
+                                    .filter(|(s, _)| s == spec)
+                                    .flat_map(|(_, ns)| ns.iter())
+                                    .collect();
+                                let entry = barrel_requests.entry(node.clone()).or_insert_with(|| Some(BTreeSet::new()));
+                                if names_for_spec.is_empty() {
+                                    *entry = None; // Star/default/unknown import: disable pruning for `node`
+                                } else if let Some(set) = entry {
+                                    set.extend(names_for_spec.into_iter().cloned());
+                                }
+                            }
                             deps.insert(node);
                         }
                         Ok(None) => {}
@@ -504,10 +915,7 @@ impl Importer {
                     }
                 }
                 if parsed.dynamic {
-                    match opts.dynamic.iter().find(|(who, _)| who.is_match(file.as_str())).map(|(_, t)| t) {
-                        Some(targets) => deps.extend(tree.files.keys().filter(|p| targets.is_match(p.as_str())).cloned()),
-                        None => m.dynamic.push(file.clone()),
-                    }
+                    Self::declare_dynamic(tree, opts, &file, &mut deps, &mut m);
                 }
                 Self::declare_reads(tree, opts, &file, parsed.reads, &mut deps, &mut m);
             }
@@ -516,182 +924,1221 @@ impl Importer {
                 if let Some(pkg) = d.strip_prefix("pkg:") {
                     m.packages.insert(pkg.to_string());
                     edges.insert(d);
-                } else if let Some(p) = d.strip_prefix("read:") {
-                    edges.insert(p.to_string());
+                } else if let Some(path) = d.strip_prefix("read:") {
+                    edges.insert(path.to_string());
                 } else {
-                    stack.push(d.clone());
+                    if !m.files.contains(&d) {
+                        stack.push(d.clone());
+                    }
                     edges.insert(d);
                 }
             }
             m.edges.insert(file, edges);
         }
-        m.unresolved.sort();
-        m.unresolved.dedup();
-        m.dynamic.sort();
-        m.undeclared_reads.sort();
         Ok(m)
     }
 }
 
-/// Whether byte `at` of `text` (comments already blanked) sits inside a
-/// single- or double-quoted string. Such strings end at the line, so the scan
-/// starts there; a regex literal is skipped so a quote in it opens nothing. A
-/// line that continues a template literal reads as code, which keeps the match.
-fn in_quotes(text: &str, at: usize) -> bool {
-    let b = text.as_bytes();
-    let start = text[..at].rfind('\n').map(|i| i + 1).unwrap_or(0);
-    let mut quote: Option<u8> = None;
-    let mut prev = b'\n';
-    let mut i = start;
-    while i < at {
-        let c = b[i];
-        match quote {
-            Some(_) if c == b'\\' => i += 1,
-            Some(q) if c == q => quote = None,
-            Some(_) => {}
-            None if c == b'\'' || c == b'"' => quote = Some(c),
-            None if c == b'`' => return false,
-            None if c == b'/' && b"(,=:[!&|?{};+\n".contains(&prev) => {
-                // A regex literal: skip to its closing slash.
-                i += 1;
-                let mut class = false;
-                while i < at && (b[i] != b'/' || class) {
-                    match b[i] {
-                        b'\\' => i += 1,
-                        b'[' => class = true,
-                        b']' => class = false,
-                        _ => {}
-                    }
-                    i += 1;
+/// Match a subpath key against a `package.json` `"exports"` or `"imports"` map,
+/// supporting exact keys and single-`*` wildcard patterns.
+fn match_export_map(map: &serde_json::Map<String, serde_json::Value>, key: &str) -> Option<String> {
+    if let Some(v) = map.get(key) {
+        return extract_condition_target(v);
+    }
+    let mut best: Option<(usize, String)> = None;
+    for (pat, v) in map {
+        let Some((pre, suf)) = pat.split_once('*') else { continue };
+        if key.len() >= pre.len() + suf.len() && key.starts_with(pre) && key.ends_with(suf) {
+            let star = &key[pre.len()..key.len() - suf.len()];
+            if let Some(t) = extract_condition_target(v) {
+                let score = pre.len() + suf.len();
+                if best.as_ref().is_none_or(|(b, _)| score > *b) {
+                    best = Some((score, t.replace('*', star)));
                 }
             }
-            None => {}
-        }
-        if !c.is_ascii_whitespace() {
-            prev = c;
-        }
-        i += 1;
-    }
-    quote.is_some()
-}
-
-/// Paths a reader names in string literals that exist in the tree, relative
-/// to its directory, its project's root or the repository: a starting point
-/// for its `reads` entry. A directory becomes `dir/**`.
-pub fn suggest_reads(repo: &Repo, tree: &Tree, graph: &Graph, file: &str) -> Result<Vec<String>> {
-    let Some(oid) = tree.files.get(file) else { return Ok(vec![]) };
-    let text = strip_comments(&String::from_utf8_lossy(&repo.blob(oid)?));
-    let dir = file.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-    let root = graph.owner(file).and_then(|o| graph.projects.get(o)).map(|p| p.root.as_str()).unwrap_or("");
-    let lit = Regex::new(r#"['"`]([\w@.\-][\w@./\-]*)['"`]"#).unwrap();
-    let mut out = BTreeSet::new();
-    for cap in lit.captures_iter(&text) {
-        let s = cap[1].trim_end_matches('/');
-        if !s.contains('/') && !s.contains('.') && s.len() < 3 {
-            continue;
-        }
-        for base in [dir, root, ""] {
-            let Some(p) = normalize(&format!("{base}/{s}")).filter(|p| !p.is_empty() && p != file) else { continue };
-            if tree.files.contains_key(&p) {
-                out.insert(p);
-                break;
-            }
-            let prefix = format!("{p}/");
-            if tree.files.range(prefix.clone()..).next().is_some_and(|(k, _)| k.starts_with(&prefix)) {
-                out.insert(format!("{p}/**"));
-                break;
-            }
         }
     }
-    Ok(out.into_iter().collect())
+    best.map(|(_, t)| t)
 }
 
-/// Drop comments and trailing commas so a tsconfig parses as JSON.
-fn strip_jsonc(s: &str) -> String {
-    let b: Vec<char> = s.chars().collect();
-    let mut out = String::with_capacity(s.len());
+fn extract_condition_target(v: &serde_json::Value) -> Option<String> {
+    match v {
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Array(arr) => arr.iter().find_map(extract_condition_target),
+        serde_json::Value::Object(o) => {
+            for cond in ["source", "import", "types", "bun", "node", "default", "require"] {
+                if let Some(val) = o.get(cond) {
+                    if let Some(s) = extract_condition_target(val) {
+                        return Some(s);
+                    }
+                }
+            }
+            o.values().find_map(extract_condition_target)
+        }
+        _ => None,
+    }
+}
+
+// ===========================================================================
+// Single-Pass Pure-Rust TS/JS Lexer & Parser
+// ===========================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum JsTok {
+    Ident(String),
+    Str(String),
+    TemplateHead(String),
+    TemplateNoSub(String),
+    Punct(char),
+    Other(String),
+}
+
+/// Single-pass JS/TS tokenizer handling:
+/// - `//` and `/* ... */` comments
+/// - `'...'` and `"..."` strings with escape sequences
+/// - nested template literals `` `...${...}...` ``
+/// - JS regex literals `/.../` disambiguated from division `/` via previous-token context
+fn lex_ts(src: &str) -> Vec<JsTok> {
+    let b = src.as_bytes();
+    let n = b.len();
     let mut i = 0;
-    let mut in_str = false;
-    while i < b.len() {
+    let mut out = Vec::with_capacity(n / 8);
+    let mut regex_allowed = true;
+    // Track brace nesting inside `${ ... }` template interpolations.
+    let mut tpl_braces: Vec<usize> = Vec::new();
+
+    while i < n {
         let c = b[i];
-        if in_str {
-            out.push(c);
-            if c == '\\' && i + 1 < b.len() {
-                out.push(b[i + 1]);
-                i += 1;
-            } else if c == '"' {
-                in_str = false;
-            }
-        } else if c == '"' {
-            in_str = true;
-            out.push(c);
-        } else if c == '/' && b.get(i + 1) == Some(&'/') {
-            while i < b.len() && b[i] != '\n' {
+        // Whitespace
+        if c.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        // Line comment
+        if c == b'/' && i + 1 < n && b[i + 1] == b'/' {
+            i += 2;
+            while i < n && b[i] != b'\n' {
                 i += 1;
             }
             continue;
-        } else if c == '/' && b.get(i + 1) == Some(&'*') {
+        }
+        // Block comment
+        if c == b'/' && i + 1 < n && b[i + 1] == b'*' {
             i += 2;
-            while i + 1 < b.len() && !(b[i] == '*' && b[i + 1] == '/') {
+            while i + 1 < n && !(b[i] == b'*' && b[i + 1] == b'/') {
                 i += 1;
             }
-            i += 1;
-        } else if c == ',' {
-            let mut j = i + 1;
-            while j < b.len() && b[j].is_whitespace() {
-                j += 1;
-            }
-            if !matches!(b.get(j), Some('}') | Some(']')) {
-                out.push(c);
-            }
-        } else {
-            out.push(c);
+            i = (i + 2).min(n);
+            continue;
         }
+        // Regex literal when preceded by an operator/keyword/opener
+        if c == b'/' && regex_allowed {
+            let start = i;
+            i += 1;
+            let mut in_class = false;
+            while i < n && b[i] != b'\n' {
+                if b[i] == b'\\' {
+                    i = (i + 2).min(n);
+                    continue;
+                }
+                if b[i] == b'[' {
+                    in_class = true;
+                } else if b[i] == b']' {
+                    in_class = false;
+                } else if b[i] == b'/' && !in_class {
+                    i += 1;
+                    while i < n && b[i].is_ascii_alphabetic() {
+                        i += 1;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            out.push(JsTok::Other(src[start..i].to_string()));
+            regex_allowed = false;
+            continue;
+        }
+        // String literal
+        if c == b'\'' || c == b'"' {
+            let q = c;
+            i += 1;
+            let mut s = String::new();
+            while i < n && b[i] != q && b[i] != b'\n' {
+                if b[i] == b'\\' && i + 1 < n {
+                    i += 1;
+                    s.push(b[i] as char);
+                    i += 1;
+                } else {
+                    let ch = src[i..].chars().next().unwrap();
+                    s.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+            if i < n && b[i] == q {
+                i += 1;
+            }
+            out.push(JsTok::Str(s));
+            regex_allowed = false;
+            continue;
+        }
+        // Template literal start
+        if c == b'`' {
+            i += 1;
+            let mut s = String::new();
+            let mut has_sub = false;
+            while i < n {
+                if b[i] == b'\\' && i + 1 < n {
+                    i += 1;
+                    s.push(b[i] as char);
+                    i += 1;
+                } else if b[i] == b'$' && i + 1 < n && b[i + 1] == b'{' {
+                    has_sub = true;
+                    i += 2;
+                    tpl_braces.push(0);
+                    break;
+                } else if b[i] == b'`' {
+                    i += 1;
+                    break;
+                } else {
+                    let ch = src[i..].chars().next().unwrap();
+                    s.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+            if has_sub {
+                out.push(JsTok::TemplateHead(s));
+                regex_allowed = true;
+            } else {
+                out.push(JsTok::TemplateNoSub(s));
+                regex_allowed = false;
+            }
+            continue;
+        }
+        // Closing `}` might resume an enclosing template literal
+        if c == b'}' {
+            if let Some(depth) = tpl_braces.last_mut() {
+                if *depth == 0 {
+                    tpl_braces.pop();
+                    let start = i;
+                    i += 1;
+                    // Continue scanning the rest of the template literal
+                    while i < n {
+                        if b[i] == b'\\' && i + 1 < n {
+                            i += 2;
+                        } else if b[i] == b'$' && i + 1 < n && b[i + 1] == b'{' {
+                            i += 2;
+                            tpl_braces.push(0);
+                            break;
+                        } else if b[i] == b'`' {
+                            i += 1;
+                            break;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    out.push(JsTok::Other(src[start..i].to_string()));
+                    regex_allowed = false;
+                    continue;
+                } else {
+                    *depth -= 1;
+                }
+            }
+            out.push(JsTok::Punct('}'));
+            i += 1;
+            regex_allowed = true;
+            continue;
+        }
+        if c == b'{' {
+            if let Some(depth) = tpl_braces.last_mut() {
+                *depth += 1;
+            }
+            out.push(JsTok::Punct('{'));
+            i += 1;
+            regex_allowed = true;
+            continue;
+        }
+        // Identifier / keyword
+        if c.is_ascii_alphabetic() || c == b'_' || c == b'$' {
+            let start = i;
+            i += 1;
+            while i < n && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'$') {
+                i += 1;
+            }
+            let word = &src[start..i];
+            regex_allowed = matches!(
+                word,
+                "return" | "throw" | "case" | "default" | "in" | "of" | "instanceof" | "typeof" | "void" | "delete" | "new" | "else" | "do" | "yield" | "await"
+            );
+            out.push(JsTok::Ident(word.to_string()));
+            continue;
+        }
+        // Number
+        if c.is_ascii_digit() {
+            let start = i;
+            i += 1;
+            while i < n && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'.') {
+                i += 1;
+            }
+            out.push(JsTok::Other(src[start..i].to_string()));
+            regex_allowed = false;
+            continue;
+        }
+        // Punctuation
+        let ch = c as char;
         i += 1;
+        out.push(JsTok::Punct(ch));
+        regex_allowed = !matches!(ch, ')' | ']');
     }
     out
 }
 
-/// Blank out `//` and `/* */` comments, keeping strings, so prose such as
-/// "since the import (ENG-1)" is not read as code.
-fn strip_comments(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    let mut quote: Option<u8> = None;
-    while i < b.len() {
-        let c = b[i];
-        match quote {
-            Some(q) => {
-                out.push(c);
-                if c == b'\\' && i + 1 < b.len() {
-                    out.push(b[i + 1]);
-                    i += 1;
-                } else if c == q || (c == b'\n' && q != b'`') {
-                    quote = None;
+fn compute_semantic_hash_js(toks: &[JsTok]) -> String {
+    let mut h = Sha256::new();
+    h.update(b"sem-js-v1\0");
+    for t in toks {
+        match t {
+            JsTok::Ident(s) => {
+                h.update(b"I:");
+                h.update(s.as_bytes());
+                h.update(b"\0");
+            }
+            JsTok::Str(s) => {
+                h.update(b"S:");
+                h.update(s.as_bytes());
+                h.update(b"\0");
+            }
+            JsTok::TemplateHead(s) => {
+                h.update(b"TH:");
+                h.update(s.as_bytes());
+                h.update(b"\0");
+            }
+            JsTok::TemplateNoSub(s) => {
+                h.update(b"TN:");
+                h.update(s.as_bytes());
+                h.update(b"\0");
+            }
+            JsTok::Punct(c) => {
+                h.update(b"P:");
+                h.update([*c as u8]);
+                h.update(b"\0");
+            }
+            JsTok::Other(s) => {
+                h.update(b"O:");
+                h.update(s.as_bytes());
+                h.update(b"\0");
+            }
+        }
+    }
+    format!("{:x}", h.finalize())
+}
+
+fn parse_ts(src: &str) -> Parsed {
+    let toks = lex_ts(src);
+    let mut p = Parsed::default();
+    p.semantic_hash = compute_semantic_hash_js(&toks);
+
+    let mut specs: BTreeSet<String> = BTreeSet::new();
+    let mut type_specs: BTreeSet<String> = BTreeSet::new();
+
+    // Pre-scan `const NAME = "literal"` and detect non-createRequire local `function require(...)`
+    let mut consts: HashMap<String, String> = HashMap::new();
+    let mut has_non_module_local_require = false;
+    let n = toks.len();
+    for i in 0..n {
+        if let JsTok::Ident(kw) = &toks[i] {
+            if kw == "const" && i + 3 < n {
+                if let (JsTok::Ident(name), JsTok::Punct('='), JsTok::Str(val)) = (&toks[i + 1], &toks[i + 2], &toks[i + 3]) {
+                    consts.insert(name.clone(), val.clone());
                 }
             }
-            None if c == b'"' || c == b'\'' || c == b'`' => {
-                quote = Some(c);
-                out.push(c);
+            if kw == "function" && i + 2 < n {
+                if let (JsTok::Ident(name), JsTok::Punct('(')) = (&toks[i + 1], &toks[i + 2]) {
+                    if name == "require" {
+                        has_non_module_local_require = true;
+                    }
+                }
             }
-            None if c == b'/' && b.get(i + 1) == Some(&b'/') => {
-                while i < b.len() && b[i] != b'\n' {
-                    i += 1;
+            if matches!(kw.as_str(), "const" | "let" | "var") && i + 3 < n {
+                if let (JsTok::Ident(name), JsTok::Punct('=')) = (&toks[i + 1], &toks[i + 2]) {
+                    if name == "require" {
+                        // `const require = createRequire(...)` is REAL Node module loading — do NOT suppress dynamic require!
+                        let is_create_req = matches!(&toks[i + 3], JsTok::Ident(rhs) if rhs == "createRequire")
+                            || (i + 5 < n && matches!(&toks[i + 5], JsTok::Ident(rhs) if rhs == "createRequire"));
+                        if !is_create_req {
+                            has_non_module_local_require = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut pure_barrel = true;
+    let mut i = 0;
+    while i < n {
+        let prev_is_dot = i > 0 && toks[i - 1] == JsTok::Punct('.');
+        match &toks[i] {
+            JsTok::Ident(w) if w == "import" && !prev_is_dot => {
+                // `import.meta.glob` / `import.meta.resolve`
+                if i + 4 < n
+                    && toks[i + 1] == JsTok::Punct('.')
+                    && matches!(&toks[i + 2], JsTok::Ident(m) if m == "meta")
+                    && toks[i + 3] == JsTok::Punct('.')
+                {
+                    if let JsTok::Ident(prop) = &toks[i + 4] {
+                        if prop == "glob" {
+                            p.reads = true;
+                            pure_barrel = false;
+                        } else if prop == "resolve" {
+                            // Check if static string or dynamic
+                            if i + 6 < n && toks[i + 5] == JsTok::Punct('(') {
+                                if let JsTok::Str(s) = &toks[i + 6] {
+                                    if i + 7 < n && matches!(toks[i + 7], JsTok::Punct(')') | JsTok::Punct(',')) {
+                                        specs.insert(s.clone());
+                                    } else {
+                                        p.dynamic = true;
+                                    }
+                                } else {
+                                    p.dynamic = true;
+                                }
+                            }
+                            pure_barrel = false;
+                        }
+                    }
+                    i += 5;
+                    continue;
+                }
+                // Dynamic `import(...)`
+                if i + 1 < n && toks[i + 1] == JsTok::Punct('(') {
+                    pure_barrel = false;
+                    parse_call_arg(&toks, i + 2, &consts, &mut specs, &mut p.dynamic);
+                    i += 2;
+                    continue;
+                }
+                // Side-effect `import "spec"`
+                if i + 1 < n {
+                    if let JsTok::Str(s) | JsTok::TemplateNoSub(s) = &toks[i + 1] {
+                        pure_barrel = false;
+                        specs.insert(s.clone());
+                        p.named_imports.push((s.clone(), vec![]));
+                        i += 2;
+                        continue;
+                    }
+                }
+                // Static `import [type] ... from "spec"`
+                pure_barrel = false;
+                let mut j = i + 1;
+                let mut is_type = false;
+                if j < n && matches!(&toks[j], JsTok::Ident(t) if t == "type") {
+                    if j + 1 < n && !matches!(&toks[j + 1], JsTok::Ident(f) if f == "from") && toks[j + 1] != JsTok::Punct(',') {
+                        is_type = true;
+                        j += 1;
+                    }
+                }
+                let mut imported_names: Vec<String> = Vec::new();
+                let mut only_named = true;
+                let mut in_braces = false;
+                let mut expect_alias = false;
+                while j < n {
+                    match &toks[j] {
+                        JsTok::Ident(f) if f == "from" && !in_braces => {
+                            if j + 1 < n {
+                                if let JsTok::Str(s) | JsTok::TemplateNoSub(s) = &toks[j + 1] {
+                                    if is_type {
+                                        type_specs.insert(s.clone());
+                                    } else {
+                                        specs.insert(s.clone());
+                                    }
+                                    p.named_imports.push((s.clone(), if only_named { imported_names } else { vec![] }));
+                                }
+                            }
+                            i = j + 2;
+                            break;
+                        }
+                        JsTok::Punct('{') => {
+                            in_braces = true;
+                            j += 1;
+                        }
+                        JsTok::Punct('}') => {
+                            in_braces = false;
+                            expect_alias = false;
+                            j += 1;
+                        }
+                        JsTok::Punct('*') => {
+                            only_named = false;
+                            j += 1;
+                        }
+                        JsTok::Punct(';') => {
+                            i = j + 1;
+                            break;
+                        }
+                        JsTok::Ident(id) => {
+                            if in_braces {
+                                if id == "as" {
+                                    expect_alias = true;
+                                } else if id == "type" && !expect_alias {
+                                    // `import { type Foo }`
+                                } else if expect_alias {
+                                    expect_alias = false;
+                                } else {
+                                    imported_names.push(id.clone());
+                                }
+                            } else {
+                                // Default import `import Foo from ...`
+                                only_named = false;
+                            }
+                            j += 1;
+                        }
+                        _ => j += 1,
+                    }
+                }
+                if j >= n {
+                    break;
                 }
                 continue;
             }
-            None if c == b'/' && b.get(i + 1) == Some(&b'*') => {
-                i += 2;
-                while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+            JsTok::Ident(w) if w == "export" && !prev_is_dot => {
+                // `export [type] { a, b as c } from "spec"` or `export * from "spec"`
+                let mut j = i + 1;
+                let mut is_type = false;
+                if j < n && matches!(&toks[j], JsTok::Ident(t) if t == "type") {
+                    is_type = true;
+                    j += 1;
+                }
+                if j < n && (toks[j] == JsTok::Punct('{') || toks[j] == JsTok::Punct('*')) {
+                    let is_star = toks[j] == JsTok::Punct('*');
+                    let mut pairs: Vec<(String, String)> = Vec::new();
+                    let mut in_braces = toks[j] == JsTok::Punct('{');
+                    let mut cur_orig: Option<String> = None;
+                    let mut saw_as = false;
+                    j += 1;
+                    let mut found_from = false;
+                    while j < n {
+                        match &toks[j] {
+                            JsTok::Ident(f) if f == "from" && !in_braces => {
+                                if j + 1 < n {
+                                    if let JsTok::Str(s) | JsTok::TemplateNoSub(s) = &toks[j + 1] {
+                                        found_from = true;
+                                        if is_type {
+                                            type_specs.insert(s.clone());
+                                        } else {
+                                            specs.insert(s.clone());
+                                        }
+                                        if is_star {
+                                            // `export * from ...` cannot be pruned unless we know all exports of target
+                                            pure_barrel = false;
+                                        } else {
+                                            for (exported, orig) in pairs {
+                                                p.reexports.insert(exported, (s.clone(), orig));
+                                            }
+                                        }
+                                    }
+                                }
+                                i = j + 2;
+                                break;
+                            }
+                            JsTok::Punct('}') => {
+                                if let Some(orig) = cur_orig.take() {
+                                    pairs.push((orig.clone(), orig));
+                                }
+                                in_braces = false;
+                                saw_as = false;
+                                j += 1;
+                            }
+                            JsTok::Punct(',') if in_braces => {
+                                if let Some(orig) = cur_orig.take() {
+                                    pairs.push((orig.clone(), orig));
+                                }
+                                saw_as = false;
+                                j += 1;
+                            }
+                            JsTok::Ident(id) if in_braces => {
+                                if id == "as" {
+                                    saw_as = true;
+                                } else if id == "type" && cur_orig.is_none() {
+                                    // `export { type Foo }`
+                                } else if saw_as {
+                                    if let Some(orig) = cur_orig.take() {
+                                        pairs.push((id.clone(), orig));
+                                    }
+                                    saw_as = false;
+                                } else {
+                                    cur_orig = Some(id.clone());
+                                }
+                                j += 1;
+                            }
+                            JsTok::Punct(';') => {
+                                i = j + 1;
+                                break;
+                            }
+                            _ => j += 1,
+                        }
+                    }
+                    if !found_from {
+                        pure_barrel = false;
+                    }
+                    if j >= n {
+                        break;
+                    }
+                    continue;
+                } else {
+                    pure_barrel = false;
                     i += 1;
+                    continue;
+                }
+            }
+            JsTok::Ident(w) if w == "require" && !prev_is_dot => {
+                pure_barrel = false;
+                if i + 2 < n && toks[i + 1] == JsTok::Punct('.') {
+                    if let JsTok::Ident(m) = &toks[i + 2] {
+                        if m == "resolve" && i + 3 < n && toks[i + 3] == JsTok::Punct('(') {
+                            parse_call_arg(&toks, i + 4, &consts, &mut specs, &mut p.dynamic);
+                            i += 4;
+                            continue;
+                        } else if m == "context" {
+                            p.dynamic = true;
+                            i += 3;
+                            continue;
+                        }
+                    }
+                }
+                if i + 1 < n && toks[i + 1] == JsTok::Punct('(') && !has_non_module_local_require {
+                    // Ignore TypeScript interface/type method declarations like `require(cond: boolean): void`
+                    let is_ts_decl = i + 3 < n && matches!(&toks[i + 2], JsTok::Ident(_)) && toks[i + 3] == JsTok::Punct(':');
+                    if !is_ts_decl {
+                        parse_call_arg(&toks, i + 2, &consts, &mut specs, &mut p.dynamic);
+                    }
+                    i += 2;
+                    continue;
                 }
                 i += 1;
-                out.push(b' ');
             }
-            None => out.push(c),
+            // Mock / test-runner loaders: `jest.mock`, `vi.mock`, `mock.module`, etc.
+            JsTok::Ident(obj) if matches!(obj.as_str(), "jest" | "vi" | "mock") && !prev_is_dot => {
+                pure_barrel = false;
+                if i + 3 < n && toks[i + 1] == JsTok::Punct('.') && toks[i + 3] == JsTok::Punct('(') {
+                    if let JsTok::Ident(m) = &toks[i + 2] {
+                        if matches!(m.as_str(), "mock" | "doMock" | "requireActual" | "importActual" | "module") {
+                            let mut dummy_dyn = false;
+                            parse_call_arg(&toks, i + 4, &consts, &mut specs, &mut dummy_dyn);
+                            i += 4;
+                            continue;
+                        }
+                    }
+                }
+                i += 1;
+            }
+            // Runtime filesystem/process read signals: `Bun.file/Glob/spawn/spawnSync`, `new Glob(`, `process.cwd(`
+            JsTok::Ident(obj) if obj == "Bun" && !prev_is_dot => {
+                pure_barrel = false;
+                if i + 2 < n && toks[i + 1] == JsTok::Punct('.') {
+                    if let JsTok::Ident(m) = &toks[i + 2] {
+                        if matches!(m.as_str(), "file" | "Glob" | "spawn" | "spawnSync") {
+                            p.reads = true;
+                        }
+                    }
+                }
+                i += 1;
+            }
+            JsTok::Ident(obj) if obj == "new" && !prev_is_dot => {
+                pure_barrel = false;
+                if i + 2 < n && matches!(&toks[i + 1], JsTok::Ident(g) if g == "Glob") && toks[i + 2] == JsTok::Punct('(') {
+                    p.reads = true;
+                }
+                i += 1;
+            }
+            JsTok::Ident(obj) if obj == "process" && !prev_is_dot => {
+                pure_barrel = false;
+                if i + 3 < n
+                    && toks[i + 1] == JsTok::Punct('.')
+                    && matches!(&toks[i + 2], JsTok::Ident(m) if m == "cwd")
+                    && toks[i + 3] == JsTok::Punct('(')
+                {
+                    p.reads = true;
+                }
+                i += 1;
+            }
+            JsTok::Punct(';') => {
+                i += 1;
+            }
+            _ => {
+                pure_barrel = false;
+                i += 1;
+            }
         }
+    }
+
+    // Only RUNTIME specs trigger FS_MODULES (so `import type { Stats } from 'node:fs'` does NOT!)
+    if specs.iter().any(|s| FS_MODULES.contains(&s.as_str())) {
+        p.reads = true;
+    }
+    p.is_pure_barrel = pure_barrel && !p.reexports.is_empty();
+    p.specs = specs.into_iter().collect();
+    p.type_specs = type_specs.into_iter().collect();
+    p
+}
+
+/// Inspect the argument inside `import(...)` / `require(...)` at token index `arg_idx`.
+/// Properly detects concatenated expressions (`import('./dir/' + x)`) as dynamic!
+fn parse_call_arg(
+    toks: &[JsTok],
+    arg_idx: usize,
+    consts: &HashMap<String, String>,
+    specs: &mut BTreeSet<String>,
+    dynamic: &mut bool,
+) {
+    if arg_idx >= toks.len() {
+        return;
+    }
+    let next_closes = arg_idx + 1 >= toks.len() || matches!(toks[arg_idx + 1], JsTok::Punct(')') | JsTok::Punct(','));
+    match &toks[arg_idx] {
+        JsTok::Str(s) | JsTok::TemplateNoSub(s) => {
+            if next_closes {
+                specs.insert(s.clone());
+            } else {
+                // e.g. `import('./dir/' + name)` -> computed dynamic import!
+                *dynamic = true;
+            }
+        }
+        JsTok::TemplateHead(head) => {
+            // `import(\`./x?v=${n}\`)` always loads ./x; any other interpolated path is computed.
+            match head.split_once('?') {
+                Some((path, _)) if !path.is_empty() => {
+                    specs.insert(path.to_string());
+                }
+                _ => *dynamic = true,
+            }
+        }
+        JsTok::Ident(name) => {
+            if next_closes {
+                if let Some(lit) = consts.get(name) {
+                    specs.insert(lit.clone());
+                    return;
+                }
+            }
+            *dynamic = true;
+        }
+        _ => {
+            *dynamic = true;
+        }
+    }
+}
+
+// ===========================================================================
+// Single-Pass Pure-Rust Python Lexer & Parser
+// ===========================================================================
+
+fn strip_python_comments_and_docstrings(src: &str) -> (String, String) {
+    // Strip `#` comments, handle triple-quoted strings/docstrings cleanly, and
+    // join `\` line continuations. Returns (clean_code_for_imports, semantic_hash).
+    let b = src.as_bytes();
+    let n = b.len();
+    let mut i = 0;
+    let mut clean = String::with_capacity(n);
+    let mut sem = Sha256::new();
+    sem.update(b"sem-py-v1\0");
+    let mut line_has_code = false;
+
+    while i < n {
+        let c = b[i];
+        // Line continuation `\` + newline
+        if c == b'\\' && i + 1 < n && (b[i + 1] == b'\n' || (b[i + 1] == b'\r' && i + 2 < n && b[i + 2] == b'\n')) {
+            i += if b[i + 1] == b'\r' { 3 } else { 2 };
+            clean.push(' ');
+            continue;
+        }
+        // Comment `#`
+        if c == b'#' {
+            while i < n && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // String prefixes (r, f, b, u, fr, rf, br, rb) followed by quote
+        let mut prefix_len = 0;
+        if matches!(c, b'r' | b'R' | b'f' | b'F' | b'b' | b'B' | b'u' | b'U') {
+            if i + 1 < n && (b[i + 1] == b'\'' || b[i + 1] == b'"') {
+                prefix_len = 1;
+            } else if i + 2 < n
+                && matches!(b[i + 1], b'r' | b'R' | b'f' | b'F' | b'b' | b'B' | b'u' | b'U')
+                && (b[i + 2] == b'\'' || b[i + 2] == b'"')
+            {
+                prefix_len = 2;
+            }
+        }
+        if prefix_len > 0 || c == b'\'' || c == b'"' {
+            let start = i;
+            let q_pos = i + prefix_len;
+            let q = b[q_pos];
+            let triple = q_pos + 2 < n && b[q_pos + 1] == q && b[q_pos + 2] == q;
+            i = q_pos + if triple { 3 } else { 1 };
+            while i < n {
+                if b[i] == b'\\' && i + 1 < n {
+                    i += 2;
+                    continue;
+                }
+                if triple {
+                    if i + 2 < n && b[i] == q && b[i + 1] == q && b[i + 2] == q {
+                        i += 3;
+                        break;
+                    }
+                    i += 1;
+                } else {
+                    if b[i] == q || b[i] == b'\n' {
+                        if b[i] == q {
+                            i += 1;
+                        }
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            let literal = &src[start..i];
+            if triple && !line_has_code {
+                // Standalone triple-quoted docstring: omit from both import scan and semantic hash!
+                clean.push_str("\"\"");
+            } else if triple {
+                // Multiline string assigned to a variable: keep semantic hash, blank newlines so fake `from x import y` inside string never matches.
+                sem.update(literal.as_bytes());
+                sem.update(b"\0");
+                clean.push_str("\"\"");
+                line_has_code = true;
+            } else {
+                sem.update(literal.as_bytes());
+                sem.update(b"\0");
+                clean.push_str(literal);
+                line_has_code = true;
+            }
+            continue;
+        }
+        if c == b'\n' {
+            clean.push('\n');
+            line_has_code = false;
+            i += 1;
+            continue;
+        }
+        let ch = src[i..].chars().next().unwrap();
+        clean.push(ch);
+        if !ch.is_whitespace() {
+            line_has_code = true;
+            let mut b4 = [0u8; 4];
+            sem.update(ch.encode_utf8(&mut b4).as_bytes());
+        }
+        i += ch.len_utf8();
+    }
+    (clean, format!("{:x}", sem.finalize()))
+}
+
+fn parse_python(src: &str) -> Parsed {
+    let (clean, semantic_hash) = strip_python_comments_and_docstrings(src);
+    let mut p = Parsed::default();
+    p.semantic_hash = semantic_hash;
+
+    // Join parenthesized `from ... import (\n ...\n)` into logical statements.
+    let mut logical_lines: Vec<(usize, String)> = Vec::new();
+    let mut cur = String::new();
+    let mut cur_indent = 0usize;
+    let mut paren_depth = 0i32;
+    for raw_line in clean.lines() {
+        let trimmed = raw_line.trim();
+        if paren_depth == 0 {
+            if trimmed.is_empty() {
+                continue;
+            }
+            cur_indent = raw_line.len() - raw_line.trim_start().len();
+            cur.clear();
+            cur.push_str(trimmed);
+        } else {
+            cur.push(' ');
+            cur.push_str(trimmed);
+        }
+        for ch in trimmed.chars() {
+            match ch {
+                '(' | '[' => paren_depth += 1,
+                ')' | ']' => paren_depth = (paren_depth - 1).max(0),
+                _ => {}
+            }
+        }
+        if paren_depth == 0 && !cur.is_empty() {
+            logical_lines.push((cur_indent, cur.clone()));
+            cur.clear();
+        }
+    }
+    if !cur.is_empty() {
+        logical_lines.push((cur_indent, cur));
+    }
+
+    let mut type_checking_indent: Option<usize> = None;
+    for (indent, line) in &logical_lines {
+        if let Some(tc_ind) = type_checking_indent {
+            if *indent <= tc_ind {
+                type_checking_indent = None;
+            }
+        }
+        if line.starts_with("if ") && (line.contains("TYPE_CHECKING:") || line.contains("typing.TYPE_CHECKING:")) {
+            type_checking_indent = Some(*indent);
+            continue;
+        }
+        // `pytest_plugins = ["pkg.fixtures", ...]`
+        if let Some(rhs) = line.strip_prefix("pytest_plugins").map(str::trim).and_then(|s| s.strip_prefix('=')) {
+            for lit in extract_py_string_literals(rhs) {
+                p.py.push((lit, vec![]));
+            }
+        }
+        // `from <mod> import <names>`
+        if let Some(rest) = line.strip_prefix("from ") {
+            if let Some((mod_part, imp_part)) = rest.split_once(" import ") {
+                let module = mod_part.trim();
+                let names: Vec<String> = imp_part
+                    .trim()
+                    .trim_matches(|c| c == '(' || c == ')')
+                    .split(',')
+                    .map(|n| n.split_whitespace().next().unwrap_or("").to_string())
+                    .filter(|n| !n.is_empty() && n != "*")
+                    .collect();
+                if !module.is_empty() {
+                    p.py.push((module.to_string(), names));
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("import ") {
+            for item in rest.split(',') {
+                if let Some(name) = item.split_whitespace().next() {
+                    if !name.is_empty() {
+                        p.py.push((name.to_string(), vec![]));
+                    }
+                }
+            }
+        }
+
+        // `import_module(...)` / `__import__(...)`
+        for func in ["import_module(", "__import__("] {
+            let mut search = line.as_str();
+            while let Some(pos) = search.find(func) {
+                let before_ok = pos == 0 || !search.as_bytes()[pos - 1].is_ascii_alphanumeric() && search.as_bytes()[pos - 1] != b'_';
+                let after = &search[pos + func.len()..];
+                if before_ok {
+                    let arg = after.trim_start();
+                    if let Some((lit, rest_after)) = take_py_string_literal(arg) {
+                        let rest_t = rest_after.trim_start();
+                        if rest_t.starts_with(')') || rest_t.starts_with(',') {
+                            p.py.push((lit, vec![]));
+                        } else {
+                            // Concatenated e.g. `import_module("pkg." + name)` -> dynamic!
+                            p.dynamic = true;
+                        }
+                    } else {
+                        p.dynamic = true;
+                    }
+                }
+                search = after;
+            }
+        }
+
+        // Runtime file/process reads (outside strings — strings already stripped from multi-line,
+        // and check identifiers directly on code outside single-line strings).
+        if !p.reads && py_line_reads_fs(line) {
+            p.reads = true;
+        }
+    }
+    p
+}
+
+fn take_py_string_literal(s: &str) -> Option<(String, &str)> {
+    let b = s.as_bytes();
+    if b.is_empty() || (b[0] != b'\'' && b[0] != b'"') {
+        return None;
+    }
+    let q = b[0];
+    let mut i = 1;
+    let mut out = String::new();
+    while i < b.len() {
+        if b[i] == b'\\' && i + 1 < b.len() {
+            out.push(b[i + 1] as char);
+            i += 2;
+            continue;
+        }
+        if b[i] == q {
+            return Some((out, &s[i + 1..]));
+        }
+        out.push(b[i] as char);
         i += 1;
     }
-    String::from_utf8_lossy(&out).to_string()
+    None
+}
+
+fn extract_py_string_literals(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = s;
+    while let Some(idx) = rest.find(['\'', '"']) {
+        if let Some((lit, after)) = take_py_string_literal(&rest[idx..]) {
+            if !lit.is_empty() {
+                out.push(lit);
+            }
+            rest = after;
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn strip_single_line_strings(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let b = line.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\'' || b[i] == b'"' {
+            let q = b[i];
+            i += 1;
+            while i < b.len() {
+                if b[i] == b'\\' && i + 1 < b.len() {
+                    i += 2;
+                    continue;
+                }
+                if b[i] == q {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push(' ');
+        } else {
+            out.push(b[i] as char);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn py_line_reads_fs(line: &str) -> bool {
+    let code = strip_single_line_strings(line);
+    static RE_PY_READS: OnceLock<regex::Regex> = OnceLock::new();
+    let re = RE_PY_READS.get_or_init(|| {
+        regex::Regex::new(r"\bopen\s*\(|\.(?:read_text|read_bytes|iterdir|r?glob)\s*\(|\bos\.(?:listdir|walk|scandir)\s*\(|\bglob\.i?glob\s*\(|\bsubprocess\.").unwrap()
+    });
+    re.is_match(&code)
+}
+
+// ===========================================================================
+// Zero-Dependency Pure-Rust Go Header Import & `//go:embed` Parser
+// ===========================================================================
+
+fn parse_go(src: &str) -> Parsed {
+    let mut p = Parsed::default();
+    let mut in_import = false;
+    let mut sem = Sha256::new();
+    sem.update(b"sem-go-v1\0");
+
+    for raw in src.lines() {
+        let trimmed = raw.trim();
+        if let Some(rest) = trimmed.strip_prefix("//go:embed ") {
+            for pat in rest.split_whitespace() {
+                p.go_embeds.push(pat.to_string());
+            }
+            sem.update(trimmed.as_bytes());
+            sem.update(b"\n");
+            continue;
+        }
+        let code = trimmed.split("//").next().unwrap_or("").trim();
+        if code.is_empty() {
+            continue;
+        }
+        sem.update(code.as_bytes());
+        sem.update(b"\n");
+        if in_import {
+            if code == ")" {
+                in_import = false;
+                continue;
+            }
+            if let Some(start) = code.find('"') {
+                if let Some(end) = code[start + 1..].find('"') {
+                    p.go_imports.push(code[start + 1..start + 1 + end].to_string());
+                }
+            }
+            continue;
+        }
+        if code.starts_with("import (") || code == "import(" {
+            in_import = true;
+            continue;
+        }
+        if let Some(rest) = code.strip_prefix("import ") {
+            if let Some(start) = rest.find('"') {
+                if let Some(end) = rest[start + 1..].find('"') {
+                    p.go_imports.push(rest[start + 1..start + 1 + end].to_string());
+                }
+            }
+        }
+    }
+    p.semantic_hash = format!("{:x}", sem.finalize());
+    p
+}
+
+/// Relative paths a file names in string literals that exist in `tree` (or are a
+/// directory that holds files there). Used by `gate diagnose` to draft a `reads` entry.
+pub fn suggest_reads(repo: &Repo, tree: &Tree, graph: &Graph, file: &str) -> Result<Vec<String>> {
+    let Some(oid) = tree.files.get(file) else {
+        return Ok(vec![]);
+    };
+    let raw = repo.blob_in(tree, oid)?;
+    let text = String::from_utf8_lossy(&raw);
+    let dir = file.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    let root = graph.owner(file).and_then(|o| graph.projects.get(o)).map(|p| p.root.as_str()).unwrap_or("");
+    let bases: Vec<&str> = [dir, root, ""].into_iter().collect();
+    static RE_STR: OnceLock<regex::Regex> = OnceLock::new();
+    let re = RE_STR.get_or_init(|| regex::Regex::new(r#"['"`]([^'"`\n$]{2,})['"`]"#).unwrap());
+    let mut found: BTreeSet<String> = BTreeSet::new();
+    for cap in re.captures_iter(&text) {
+        let lit = cap[1].trim_end_matches('/');
+        if !lit.contains('/') && !lit.contains('.') {
+            continue;
+        }
+        for base in &bases {
+            let joined = if base.is_empty() { lit.to_string() } else { format!("{base}/{lit}") };
+            let Some(p) = normalize(&joined) else { continue };
+            if p.is_empty() || p == file {
+                continue;
+            }
+            if tree.files.contains_key(&p) {
+                found.insert(p);
+                break;
+            }
+            let prefix = format!("{p}/");
+            if tree.files.range(prefix.clone()..).next().is_some_and(|(k, _)| k.starts_with(&prefix)) {
+                found.insert(format!("{p}/**"));
+                break;
+            }
+        }
+    }
+    Ok(found.into_iter().collect())
+}
+
+/// Remove `//`, `/* */` comments and trailing commas from JSONC (`tsconfig.json`).
+fn strip_jsonc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let b = s.as_bytes();
+    let mut i = 0;
+    let mut in_str = false;
+    while i < b.len() {
+        if in_str {
+            if b[i] == b'\\' && i + 1 < b.len() {
+                out.push(b[i] as char);
+                out.push(b[i + 1] as char);
+                i += 2;
+                continue;
+            }
+            if b[i] == b'"' {
+                in_str = false;
+            }
+            out.push(b[i] as char);
+            i += 1;
+            continue;
+        }
+        if b[i] == b'"' {
+            in_str = true;
+            out.push('"');
+            i += 1;
+        } else if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'/' {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+        } else if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(b.len());
+        } else {
+            out.push(b[i] as char);
+            i += 1;
+        }
+    }
+    let mut clean = String::with_capacity(out.len());
+    let cb = out.as_bytes();
+    for j in 0..cb.len() {
+        if cb[j] == b',' {
+            let mut k = j + 1;
+            while k < cb.len() && cb[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if k < cb.len() && (cb[k] == b'}' || cb[k] == b']') {
+                continue;
+            }
+        }
+        clean.push(cb[j] as char);
+    }
+    clean
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ts_lexer_handles_regex_template_import_type_concat_and_create_require() {
+        // 1. Regex literal with `//` must NOT hide the next import
+        let p = parse_ts("const re = /https?:\\/\\//;\nimport { a } from './a';\n");
+        assert_eq!(p.specs, ["./a"]);
+
+        // 2. Multiline template literal with SQL `from 'users'` must NOT become an import
+        let p = parse_ts("const q = `\nselect * from 'users'\n`;\nimport { b } from './b';\n");
+        assert_eq!(p.specs, ["./b"]);
+
+        // 3. `import type { Stats } from 'node:fs'` must NOT trigger runtime reads
+        let p = parse_ts("import type { Stats } from 'node:fs';\nexport const x = 1;\n");
+        assert!(!p.reads);
+        assert_eq!(p.type_specs, ["node:fs"]);
+
+        // 4. Concatenated `import('./dir/' + name)` must set `dynamic = true`
+        let p = parse_ts("const m = import('./dir/' + name);\n");
+        assert!(p.dynamic);
+        assert!(p.specs.is_empty());
+
+        // 5. `createRequire` must NOT suppress dynamic `require(x)`
+        let p = parse_ts("import { createRequire } from 'node:module';\nconst require = createRequire(import.meta.url);\nrequire(target);\n");
+        assert!(p.dynamic);
+
+        // 6. Method calls `auth.require(role)` must NOT set `dynamic = true`
+        let p = parse_ts("auth.require(role); obj.import(item);\n");
+        assert!(!p.dynamic);
+
+        // 7. Semantic hash ignores comments & whitespace, but catches numbers, regexes, and template tails
+        let h1 = parse_ts("export const x = 1; // comment\n").semantic_hash;
+        let h2 = parse_ts("/* doc */\nexport   const x   =   1;\n").semantic_hash;
+        let h3 = parse_ts("export const x = 2;\n").semantic_hash;
+        assert_eq!(h1, h2);
+        assert_ne!(h1, h3);
+
+        let r1 = parse_ts("export const re = /foo/;\n").semantic_hash;
+        let r2 = parse_ts("export const re = /bar/;\n").semantic_hash;
+        assert_ne!(r1, r2);
+
+        let t1 = parse_ts("export const s = `${x}_a`;\n").semantic_hash;
+        let t2 = parse_ts("export const s = `${x}_b`;\n").semantic_hash;
+        assert_ne!(t1, t2);
+    }
+
+    #[test]
+    fn python_lexer_handles_docstrings_continuations_dynamic_concat_and_semantic_hash() {
+        let p = parse_python("\"\"\"\nfrom fake import nope\nopen('fake')\n\"\"\"\nfrom pkg import \\\n  mod\nimport_module('a.' + x)\n");
+        assert_eq!(p.py, vec![("pkg".into(), vec!["mod".into()])]);
+        assert!(p.dynamic);
+        assert!(!p.reads);
+
+        let p2 = parse_python("import importlib\nimportlib.import_module('my_pkg.sub')\n");
+        assert!(!p2.dynamic);
+        assert!(p2.py.iter().any(|(m, _)| m == "my_pkg.sub"));
+
+        let s1 = parse_python("\"\"\"Docstring v1\"\"\"\ndef f(x):\n    # c1\n    return x + 1\n").semantic_hash;
+        let s2 = parse_python("\"\"\"Docstring v2\"\"\"\ndef f(x):\n    # c2\n    return x + 1\n").semantic_hash;
+        let s3 = parse_python("def f(x):\n    return x + 2\n").semantic_hash;
+        assert_eq!(s1, s2);
+        assert_ne!(s1, s3);
+    }
+
+    #[test]
+    fn go_parser_reads_imports_and_embeds() {
+        let p = parse_go("package main\nimport (\n  \"fmt\"\n  \"github.com/acme/lib/util\"\n)\n//go:embed templates/*.html\nvar fs embed.FS\n");
+        assert_eq!(p.go_imports, ["fmt", "github.com/acme/lib/util"]);
+        assert_eq!(p.go_embeds, ["templates/*.html"]);
+    }
 }

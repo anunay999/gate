@@ -2,7 +2,7 @@
 //! `gate decide` and emits a matrix, one `run` job per service profile that
 //! reads it, and one always-running gate job that posts the required check names.
 
-use crate::config::Config;
+use crate::config::{Config, LedgerBackend};
 use std::collections::BTreeSet;
 use std::fmt::Write;
 
@@ -71,6 +71,36 @@ pub fn workflow(cfg: &Config) -> String {
         None => format!("      - name: Install gate\n        run: {}", cfg.install),
     };
     let install = &install_step;
+    let restore_ledger = match cfg.ledger_backend {
+        LedgerBackend::Cache => r#"      - name: Restore the ledger
+        uses: actions/cache/restore@v4
+        with:
+          path: .gate/ledger.jsonl
+          key: gate-ledger-${{ github.run_id }}
+          restore-keys: gate-ledger-"#,
+        LedgerBackend::GitRef => r#"      - name: Restore the ledger
+        run: gate ledger sync-ref --pull"#,
+    };
+    let save_ledger = match cfg.ledger_backend {
+        LedgerBackend::Cache => r#"      - uses: actions/cache/save@v4
+        if: needs.plan.result == 'success'
+        with:
+          path: .gate/ledger.jsonl
+          key: gate-ledger-${{ github.run_id }}"#,
+        LedgerBackend::GitRef => r#"      - name: Sync ledger to git ref
+        if: needs.plan.result == 'success' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        run: gate ledger sync-ref --push"#,
+    };
+    let gate_contents_perm = match cfg.ledger_backend {
+        LedgerBackend::Cache => "read",
+        LedgerBackend::GitRef => "write",
+    };
+    let decide_cmd = if cfg.base_config {
+        "gate decide --tier auto --base-config --github --out .gate/decision.json"
+    } else {
+        "gate decide --tier auto --github --out .gate/decision.json"
+    };
+
     let mut y = String::new();
     let _ = write!(
         y,
@@ -116,22 +146,21 @@ jobs:
         with:
           ref: ${{{{ env.GATE_HEAD }}}}
           fetch-depth: 0
+          filter: blob:none
+          fetch-tags: false
 {install}
       - name: Fail when this workflow drifted from ci.config.json
         run: gate generate --check
-      - name: Restore the ledger
-        uses: actions/cache/restore@v4
-        with:
-          path: .gate/ledger.jsonl
-          key: gate-ledger-${{{{ github.run_id }}}}
-          restore-keys: gate-ledger-
+{restore_ledger}
       - name: Decide
         id: decide
-        run: gate decide --tier auto --github --out .gate/decision.json
+        run: {decide_cmd}
       - uses: actions/upload-artifact@v4
         with:
           name: gate-decision
-          path: .gate/decision.json
+          path: |
+            .gate/decision.json
+            .gate/ledger.jsonl
           include-hidden-files: true
 "#
     );
@@ -164,6 +193,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{{{ env.GATE_HEAD }}}}
+          persist-credentials: false
 {install}
       - uses: actions/download-artifact@v4
         with:
@@ -177,7 +207,16 @@ jobs:
         let _ = write!(
             y,
             r#"      - name: Run the check
-        run: gate run --record .gate/decision.json --check "${{{{ matrix.check }}}}" --shard "${{{{ matrix.shard }}}}"
+        env:
+          GATE_CHECK: ${{{{ matrix.check }}}}
+          GATE_BATCH: ${{{{ matrix.batch }}}}
+          GATE_SHARD: ${{{{ matrix.shard }}}}
+        run: |
+          if [ -n "$GATE_BATCH" ]; then
+            gate run --record .gate/decision.json --batch "$GATE_BATCH" --shard "$GATE_SHARD"
+          else
+            gate run --record .gate/decision.json --check "$GATE_CHECK" --shard "$GATE_SHARD"
+          fi
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -194,6 +233,11 @@ jobs:
         cfg.required_checks.iter().map(|r| r.name.clone()).collect()
     };
     let quoted: Vec<String> = names.iter().map(|n| scalar(&serde_json::Value::String(n.clone()))).collect();
+    let gate_checkout = if cfg.install.starts_with("uses ") {
+        "      - uses: actions/checkout@v4\n        with:\n          ref: ${{ env.GATE_HEAD }}\n          sparse-checkout: |\n            ci.config.json\n            ci.config.ts\n            .gate\n          sparse-checkout-cone-mode: false"
+    } else {
+        "      - uses: actions/checkout@v4\n        with:\n          ref: ${{ env.GATE_HEAD }}"
+    };
     let _ = write!(
         y,
         r#"
@@ -209,31 +253,31 @@ jobs:
     if: always()
     runs-on: {small}
     permissions:
-      contents: read
+      contents: {gate_contents_perm}
       statuses: write
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{{{ env.GATE_HEAD }}}}
+{gate_checkout}
 {install}
       - uses: actions/download-artifact@v4
         with:
           path: .gate/artifacts
-      - name: Restore the ledger
-        uses: actions/cache/restore@v4
-        with:
-          path: .gate/ledger.jsonl
-          key: gate-ledger-${{{{ github.run_id }}}}
-          restore-keys: gate-ledger-
+{restore_ledger}
+      # Merge the ledger snapshot captured during plan so cache eviction or
+      # concurrent runs cannot invalidate ledger hits recorded by plan.
+      - name: Merge ledger snapshot
+        if: needs.plan.result == 'success'
+        run: |
+          mkdir -p .gate
+          for snap in .gate/artifacts/gate-decision/ledger.jsonl .gate/artifacts/ledger.jsonl; do
+            if [ -f "$snap" ]; then
+              cat "$snap" >> .gate/ledger.jsonl
+            fi
+          done
       # Remembers what passed, by content hash, so no later run repeats it.
       - name: Record passes
         if: needs.plan.result == 'success'
-        run: gate verify --artifacts .gate/artifacts --head "$GATE_HEAD" --write-ledger --no-fail
-      - uses: actions/cache/save@v4
-        if: needs.plan.result == 'success'
-        with:
-          path: .gate/ledger.jsonl
-          key: gate-ledger-${{{{ github.run_id }}}}
+        run: gate verify --artifacts .gate/artifacts --head "$GATE_HEAD" --write-ledger --summary --no-fail
+{save_ledger}
       - name: Verify and post the required statuses
         env:
           GH_TOKEN: ${{{{ github.token }}}}
@@ -241,8 +285,15 @@ jobs:
           failed=0
           for name in {names}; do
             if gate verify --artifacts .gate/artifacts --head "$GATE_HEAD" --name "$name"; then state=success; else state=failure; failed=1; fi
-            gh api "repos/$GITHUB_REPOSITORY/statuses/$GATE_HEAD" -f state="$state" -f context="$name" \
-              -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" > /dev/null
+            if ! err=$(gh api "repos/$GITHUB_REPOSITORY/statuses/$GATE_HEAD" -f state="$state" -f context="$name" \
+              -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" 2>&1 >/dev/null); then
+              if printf '%s' "$err" | grep -qiE '403|Resource not accessible by integration'; then
+                echo "gate: note: skipping commit status '$name' (read-only token, e.g. fork PR)" >&2
+              else
+                printf '%s\n' "$err" >&2
+                exit 1
+              fi
+            fi
           done
           exit $failed
 "#,
@@ -269,5 +320,38 @@ mod tests {
         assert_eq!(FIXED_JOBS, jobs.len() - cfg.needs_profiles().len());
         assert!(y.contains(r#"for name in "Web: CI" "Docs: CI"; do"#), "{y}");
         assert!(y.contains("statuses: write") && y.contains("--write-ledger"), "{y}");
+        assert!(y.contains("filter: blob:none") && y.contains("fetch-tags: false"), "{y}");
+        assert!(y.contains("persist-credentials: false"), "{y}");
+        assert!(y.contains("sparse-checkout:") && y.contains("sparse-checkout-cone-mode: false"), "{y}");
+        assert!(y.contains("--batch") && y.contains("--summary"), "{y}");
+        assert!(y.contains("Resource not accessible by integration"), "{y}");
+    }
+
+    #[test]
+    fn base_config_and_git_ref_ledger_backend_emit_expected_flags() {
+        let cfg = Config::parse(
+            r#"{"schema": 1, "baseConfig": true, "ledgerBackend": "git-ref",
+                "checks": {"web:test": {"project": "web", "command": "true"}}}"#,
+        )
+        .unwrap();
+        let y = workflow(&cfg);
+        assert!(y.contains("gate decide --tier auto --base-config --github --out .gate/decision.json"), "{y}");
+        assert!(y.contains("gate ledger sync-ref --pull"), "{y}");
+        assert!(y.contains("gate ledger sync-ref --push"), "{y}");
+        assert!(y.contains("contents: write"), "{y}");
+        assert!(!y.contains("actions/cache/restore"), "{y}");
+        assert!(!y.contains("actions/cache/save"), "{y}");
+    }
+
+    #[test]
+    fn shell_install_omits_sparse_checkout_in_gate_job() {
+        let cfg = Config::parse(
+            r#"{"schema": 1, "install": "cargo build --release --locked",
+                "checks": {"gate:test": {"project": "gate", "command": "cargo test"}}}"#,
+        )
+        .unwrap();
+        let y = workflow(&cfg);
+        assert!(!y.contains("sparse-checkout:"), "{y}");
+        assert!(y.contains("run: cargo build --release --locked"), "{y}");
     }
 }

@@ -31,9 +31,12 @@ pub enum Code {
     MapFallback,
     // Why a check runs although Layer 1 does not require it here.
     RankedHighRisk,
+    ExploreAudit,
     ShadowMode,
+    QuarantinedNonBlocking,
     // Why a check is skipped.
     NotAffected,
+    NoSemanticChange,
     LedgerHit,
     CacheHit,
     DeferredToTier,
@@ -97,7 +100,15 @@ pub struct RunItem {
     pub shards: u32,
     pub layer: Layer,
     pub reason: Reason,
+    /// For RankedHighRisk / ExploreAudit items: the underlying Layer 1 reason code
+    /// so diagnostics preserve exact Touch context.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_reason: Option<Code>,
     pub hash: String,
+    /// Mapped partial slices: distinct content hash for the selected slice so a
+    /// partial slice never stamps the full-suite hash into the ledger.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slice_hash: Option<String>,
     /// Mapped checks: the test files to run. Absent means the whole suite.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub files: Option<Vec<String>>,
@@ -109,6 +120,9 @@ pub struct RunItem {
     /// Shadow items: what an enforcing decision would have done instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub would_skip: Option<Reason>,
+    /// Quarantined test files/cases in this check (non-blocking visibility).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quarantined: Vec<String>,
     pub est_seconds: u64,
     /// Advisory, with a model only: P(a failure of this item would be flaky).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -285,11 +299,60 @@ pub fn phrase(r: &Reason) -> String {
         Code::UnmappedFileInScope => format!("non-code file next to its tests: {files}"),
         Code::MapFallback => "import map incomplete, so the whole suite runs".into(),
         Code::RankedHighRisk => format!("pulled forward: likely to fail (score {:.2})", r.score.unwrap_or_default()),
+        Code::ExploreAudit => "pulled forward: deterministic exploration audit".into(),
         Code::ShadowMode => "shadow mode: not enforced yet".into(),
+        Code::QuarantinedNonBlocking => "quarantined: runs non-blockingly".into(),
         Code::NotAffected => "not affected".into(),
+        Code::NoSemanticChange => "no semantic code change (comments/formatting/types only)".into(),
         Code::LedgerHit => "already passed with this exact content".into(),
         Code::CacheHit => "cache hit".into(),
         Code::DeferredToTier => format!("waits for the {} stage", r.tier.map(|t| t.as_str()).unwrap_or("later")),
+    }
+}
+
+impl Record {
+    /// Markdown decision card for `$GITHUB_STEP_SUMMARY`.
+    pub fn github_summary(&self) -> String {
+        use std::fmt::Write as _;
+        let mut o = String::new();
+        let _ = writeln!(
+            o,
+            "### gate decision (`{}` · {} changed files)\n",
+            self.inputs.tier.as_str(),
+            self.inputs.changed_files
+        );
+        let _ = writeln!(
+            o,
+            "**{} run** · **{} skipped** · ~{} runner min · ~{}s wall · ~${:.2}\n",
+            self.run.len(),
+            self.skipped.len(),
+            self.estimate.runner_minutes,
+            self.estimate.wall_seconds,
+            self.estimate.usd
+        );
+        if !self.run.is_empty() || !self.skipped.is_empty() {
+            let _ = writeln!(o, "| Status | Check | Code | Details |\n| --- | --- | --- | --- |");
+            for r in &self.run {
+                let mut why = phrase(&r.reason);
+                if let (Some(f), Some(t)) = (&r.files, r.files_total) {
+                    why.push_str(&format!(" ({}/{} test files)", f.len(), t));
+                }
+                if r.shards > 1 {
+                    why.push_str(&format!(" · {} shards", r.shards));
+                }
+                let _ = writeln!(o, "| Run | `{}` | `{}` | {} |", r.check, code_name(r.reason.code), why);
+            }
+            for s in &self.skipped {
+                let _ = writeln!(o, "| Skip | `{}` | `{}` | {} |", s.check, code_name(s.reason.code), phrase(&s.reason));
+            }
+        }
+        if !self.fallbacks.is_empty() {
+            let _ = writeln!(o, "\n**Fallbacks (fail-open):**");
+            for f in &self.fallbacks {
+                let _ = writeln!(o, "- `{}`: `{}` ({}) — {}", f.check, f.code, f.count, f.examples.join(", "));
+            }
+        }
+        o
     }
 }
 
