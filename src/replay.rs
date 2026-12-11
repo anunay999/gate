@@ -212,15 +212,19 @@ fn median(v: &mut [f64]) -> f64 {
     v[v.len() / 2]
 }
 
-/// Every path-suffix of the selected files, so a logged path (relative to
-/// the package the runner started in) is looked up in one step.
+/// Every directory-qualified path-suffix of the selected files, so a logged
+/// path (relative to the package the runner started in) is looked up in one step
+/// without allowing bare filenames like `index.test.ts` to collide across packages.
 fn suffixes(selected: &[String]) -> HashSet<&str> {
     let mut out = HashSet::new();
     for s in selected {
         out.insert(s.as_str());
         for (i, c) in s.char_indices() {
             if c == '/' {
-                out.insert(&s[i + 1..]);
+                let tail = &s[i + 1..];
+                if tail.contains('/') {
+                    out.insert(tail);
+                }
             }
         }
     }
@@ -373,20 +377,26 @@ fn outcomes(cfg: &Config, unit_jobs: &[&Job]) -> Found {
 }
 
 /// Adds one commit's outcomes to the history later decisions read.
+/// Sums shard durations per (run_id, run_attempt, check) so `Hist.p50_seconds`
+/// represents the whole check's work (matching `engine::billed_seconds` dividing by shards).
 fn learn(cfg: &Config, found: &BTreeMap<String, (Vec<String>, Vec<String>, bool)>, unit_jobs: &[&Job], counters: &mut BTreeMap<String, (u32, u32)>, durations: &mut BTreeMap<String, Vec<u64>>) {
     for (id, (hard, _, _)) in found {
         let c = counters.entry(id.clone()).or_default();
         c.0 += 1;
         c.1 += u32::from(!hard.is_empty());
     }
+    let mut per_run: BTreeMap<(&str, u64, u32), u64> = BTreeMap::new();
     for j in unit_jobs.iter().filter(|j| j.conclusion.as_deref() == Some("success")) {
         for (id, c) in &cfg.checks {
             if claims(id, c, &j.name) {
-                let v = durations.entry(id.clone()).or_default();
-                let at = v.partition_point(|s| *s < j.seconds());
-                v.insert(at, j.seconds());
+                *per_run.entry((id.as_str(), j.run_id, j.run_attempt.unwrap_or(1))).or_default() += j.seconds();
             }
         }
+    }
+    for ((id, _, _), total_secs) in per_run {
+        let v = durations.entry(id.to_string()).or_default();
+        let at = v.partition_point(|s| *s < total_secs);
+        v.insert(at, total_secs);
     }
 }
 
@@ -520,61 +530,71 @@ pub fn run(repo_dir: &Path, cfg: &Config, runs: &[Run], jobs: &[Job], opts: &Opt
         eprintln!("gate: sampled down to {} decisions", decided.iter().filter(|d| **d).count());
     }
 
-    // Facts are a pure function of two trees, so they are computed in parallel.
+    // Facts are a pure function of two trees, so they are computed in parallel
+    // with work-stealing and a thread-safe shared parse cache.
     let todo: Vec<&Unit> = units.iter().zip(&decided).filter(|(_, d)| **d).map(|(u, _)| u).collect();
     let threads = opts.threads.max(1).min(todo.len().max(1));
-    let chunk = todo.len().div_ceil(threads).max(1);
     let want_meta = opts.export_rows.is_some() || cfg.model.is_some();
-    let mut computed: Vec<Option<(Facts, u64, Meta)>> = Vec::with_capacity(todo.len());
-    let results: Vec<Vec<Option<(Facts, u64, Meta)>>> = std::thread::scope(|s| {
-        let handles: Vec<_> = todo
-            .chunks(chunk)
-            .map(|part| {
+    let shared_cache = crate::imports::SharedParseCache::new();
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let slots: std::sync::Mutex<Vec<Option<(Facts, u64, Meta)>>> = std::sync::Mutex::new(vec![None; todo.len()]);
+    std::thread::scope(|s| {
+        let handles: Vec<_> = (0..threads)
+            .map(|_| {
+                let (todo, shared_cache, next_idx, slots) = (&todo, &shared_cache, &next_idx, &slots);
                 s.spawn(move || {
                     let repo = Repo::open(repo_dir).expect("repo opens");
-                    let mut engine = Engine::new();
+                    let mut engine = Engine::with_shared_cache(std::sync::Arc::clone(shared_cache));
                     // History predates some projects; a check for one is simply not affected then.
                     engine.lenient = true;
-                    part.iter()
-                        .enumerate()
-                        .map(|(n, u)| {
-                            if n > 0 && n % 500 == 0 {
-                                eprintln!("gate: a worker reached {n} of {}", part.len());
-                            }
-                            // Main compares with its first parent, a pull request with its merge base.
-                            let diff_base = if u.tier == Tier::Main { repo.rev_parse(&u.base) } else { repo.merge_base(&u.base, &u.sha) };
-                            let Ok(diff_base) = diff_base else { return None };
-                            let t = Instant::now();
-                            match engine.facts(&repo, cfg, &u.base, &u.sha, &diff_base) {
-                                Ok(f) => {
-                                    let ms = t.elapsed().as_millis() as u64;
-                                    let meta = if want_meta { crate::predict::gather_meta(&repo, &diff_base, &u.sha) } else { Meta::default() };
-                                    Some((f, ms, meta))
+                    let mut local: Vec<(usize, Option<(Facts, u64, Meta)>)> = Vec::new();
+                    loop {
+                        let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let Some(u) = todo.get(idx) else { break };
+                        if idx > 0 && idx % 500 == 0 {
+                            eprintln!("gate: workers reached {idx} of {}", todo.len());
+                        }
+                        let diff_base = if u.tier == Tier::Main { repo.rev_parse(&u.base) } else { repo.merge_base(&u.base, &u.sha) };
+                        let item = match diff_base {
+                            Ok(diff_base) => {
+                                let t = Instant::now();
+                                match engine.facts(&repo, cfg, &u.base, &u.sha, &diff_base) {
+                                    Ok(f) => {
+                                        let ms = t.elapsed().as_millis() as u64;
+                                        let meta = if want_meta { crate::predict::gather_meta(&repo, &diff_base, &u.sha) } else { Meta::default() };
+                                        Some((f, ms, meta))
+                                    }
+                                    Err(e) => {
+                                        eprintln!("gate: no decision for {}: {e:#}", &u.sha[..10.min(u.sha.len())]);
+                                        None
+                                    }
                                 }
-                                Err(e) => {
-                                    eprintln!("gate: no decision for {}: {e:#}", &u.sha[..10]);
-                                    None
-                                }
                             }
-                        })
-                        .collect()
+                            Err(_) => None,
+                        };
+                        local.push((idx, item));
+                    }
+                    let mut guard = slots.lock().unwrap();
+                    for (idx, item) in local {
+                        guard[idx] = item;
+                    }
                 })
             })
             .collect();
-        handles.into_iter().map(|h| h.join().expect("worker finishes")).collect()
+        for h in handles {
+            h.join().expect("worker finishes");
+        }
     });
-    for part in results {
-        computed.extend(part);
-    }
-    let mut computed = computed.into_iter();
+    let mut computed = slots.into_inner().unwrap().into_iter();
     let facts: Vec<Option<(Facts, u64, Meta)>> = decided.iter().map(|d| if *d { computed.next().flatten() } else { None }).collect();
 
+    // Keep run_id -> created epoch in scope so the main loop never re-scans `ci_runs` (O(U × R)).
+    let run_created_all: HashMap<u64, i64> = ci_runs.iter().map(|r| (r.id, epoch(&r.created_at).unwrap_or(0))).collect();
     // A check counts as added work only once its job existed in CI.
     let first_seen: BTreeMap<String, i64> = {
-        let created: HashMap<u64, i64> = ci_runs.iter().map(|r| (r.id, epoch(&r.created_at).unwrap_or(0))).collect();
         let mut seen: BTreeMap<String, i64> = BTreeMap::new();
         for j in jobs {
-            let Some(at) = created.get(&j.run_id) else { continue };
+            let Some(at) = run_created_all.get(&j.run_id) else { continue };
             for (id, c) in &cfg.checks {
                 if claims(id, c, &j.name) {
                     let e = seen.entry(id.clone()).or_insert(*at);
@@ -848,7 +868,7 @@ pub fn run(repo_dir: &Path, cfg: &Config, runs: &[Run], jobs: &[Job], opts: &Opt
         // Slices replace their check's jobs: (rows, estimated) for the full and push decisions.
         let (mut slices_full, mut slices_push, mut est_full, mut est_push) = (0f64, 0f64, 0f64, 0f64);
         let (mut usd_before, mut usd_full, mut usd_push) = (0f64, 0f64, 0f64);
-        let run_created: HashMap<u64, i64> = ci_runs.iter().filter(|r| u.run_ids.contains(&r.id)).map(|r| (r.id, epoch(&r.created_at).unwrap_or(0))).collect();
+        let run_created = &run_created_all;
         let (mut sig_b, mut sig_a) = (0i64, 0i64);
         let mut ran: HashSet<&str> = HashSet::new();
         for j in &unit_jobs {
@@ -1139,16 +1159,94 @@ pub fn run(repo_dir: &Path, cfg: &Config, runs: &[Run], jobs: &[Job], opts: &Opt
 }
 
 /// Upper bound on the miss rate at 95% confidence after `n` failures with
-/// `k` misses (rule of three for k = 0, Wilson otherwise).
+/// `k` misses (exact supermartingale rule-of-three for k = 0, anytime-valid
+/// Beta-Binomial confidence sequence otherwise).
 pub fn upper_bound(k: u64, n: u64) -> f64 {
+    anytime_upper_bound(k, n, 0.05)
+}
+
+/// Anytime-valid (sequentially valid under arbitrary peeking, Howard-Ramdas 2021)
+/// upper confidence bound on miss rate $p$ at significance `alpha` after `n`
+/// failures with `k` misses.
+///
+/// For $k = 0$: the exact nonnegative supermartingale $M_n(p_0) = (1 - p_0)^{-n}$
+/// yields $p \le 1 - \alpha^{1/n}$ (at $\alpha = 0.05$, $\approx 3/n$).
+/// For $k > 0$: uses a Beta(1, 1) mixture likelihood ratio e-process
+/// $E_n(p_0) = \frac{B(k+1, n-k+1)}{p_0^k (1-p_0)^{n-k}}$ inverted at $1/\alpha$
+/// via deterministic bisection over $p_0 \in (k/n, 1)$.
+pub fn anytime_upper_bound(k: u64, n: u64, alpha: f64) -> f64 {
     if n == 0 {
         return 1.0;
     }
+    let alpha = alpha.clamp(1e-12, 0.5);
     if k == 0 {
-        return (3.0 / n as f64).min(1.0);
+        return (1.0 - alpha.powf(1.0 / n as f64)).min(1.0);
     }
-    let (z, n, p) = (1.96f64, n as f64, k as f64 / n as f64);
-    ((p + z * z / (2.0 * n) + z * ((p * (1.0 - p) + z * z / (4.0 * n)) / n).sqrt()) / (1.0 + z * z / n)).min(1.0)
+    if k >= n {
+        return 1.0;
+    }
+    let threshold = (1.0 / alpha).ln();
+    // log B(k+1, n-k+1) = lgamma(k+1) + lgamma(n-k+1) - lgamma(n+2)
+    let log_beta = lgamma(k as f64 + 1.0) + lgamma((n - k) as f64 + 1.0) - lgamma(n as f64 + 2.0);
+    let log_e = |p0: f64| -> f64 {
+        let p0 = p0.clamp(1e-12, 1.0 - 1e-12);
+        log_beta - (k as f64) * p0.ln() - ((n - k) as f64) * (1.0 - p0).ln()
+    };
+    let mut lo = k as f64 / n as f64;
+    let mut hi = 1.0 - 1e-12;
+    if log_e(hi) < threshold {
+        return 1.0;
+    }
+    for _ in 0..60 {
+        let mid = 0.5 * (lo + hi);
+        if log_e(mid) >= threshold {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    hi.min(1.0)
+}
+
+/// Lanczos approximation of $\ln \Gamma(x)$ for $x > 0$ (deterministic, zero deps).
+fn lgamma(x: f64) -> f64 {
+    const COEFFS: [f64; 9] = [
+        0.99999999999980993,
+        676.5203681218851,
+        -1259.1392167224028,
+        771.32342877765313,
+        -176.61502916214059,
+        12.507343278686905,
+        -0.13857109526572012,
+        9.9843695780195716e-6,
+        1.5056327351493116e-7,
+    ];
+    let z = x - 1.0;
+    let mut sum = COEFFS[0];
+    for (i, &c) in COEFFS.iter().enumerate().skip(1) {
+        sum += c / (z + i as f64);
+    }
+    let t = z + 7.5;
+    0.5 * (2.0 * std::f64::consts::PI).ln() + (z + 0.5) * t.ln() - t + sum.ln()
+}
+
+/// Nonparametric Bernoulli e-CUSUM change-point detector (Shin, Ramdas & Rinaldo 2024).
+/// Tests $H_0: p_t \le p_{\text{base}}$ vs $H_1: p_t = p_{\text{alt}} > p_{\text{base}}$
+/// with nonasymptotic Average Run Length $\text{ARL} \ge \text{threshold}$.
+/// Returns `Some((index, peak_e_value))` on the first crossing of `threshold`.
+pub fn bernoulli_ecusum(stream: &[bool], p_base: f64, p_alt: f64, threshold: f64) -> Option<(usize, f64)> {
+    let p0 = p_base.clamp(1e-6, 1.0 - 1e-6);
+    let p1 = p_alt.clamp(p0 + 1e-6, 1.0 - 1e-6);
+    let log_thr = threshold.max(1.0).ln();
+    let mut log_s = 0.0f64;
+    for (idx, &hit) in stream.iter().enumerate() {
+        let lr = if hit { (p1 / p0).ln() } else { ((1.0 - p1) / (1.0 - p0)).ln() };
+        log_s = (log_s + lr).max(0.0);
+        if log_s >= log_thr {
+            return Some((idx, log_s.exp()));
+        }
+    }
+    None
 }
 
 pub fn markdown(r: &Report) -> String {

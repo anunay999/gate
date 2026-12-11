@@ -205,9 +205,65 @@ pub fn ran(row: &Row, last_push: bool) -> bool {
     }
 }
 
+/// Count `[1d, 3d, 7d, 21d]` windows in ONE reverse pass over a `VecDeque<Seen>`
+/// instead of scanning the queue 4–8 separate times.
+fn count_windows(q: Option<&VecDeque<Seen>>, at: i64) -> ([u32; 4], [u32; 4], [u32; 4]) {
+    let mut runs = [0u32; 4];
+    let mut hard = [0u32; 4];
+    let mut trans = [0u32; 4];
+    let Some(q) = q else {
+        return (runs, hard, trans);
+    };
+    let cutoffs = [at - WINDOWS[0] * DAY, at - WINDOWS[1] * DAY, at - WINDOWS[2] * DAY, at - WINDOWS[3] * DAY];
+    for s in q.iter().rev() {
+        if s.t <= cutoffs[3] {
+            break;
+        }
+        let h = s.hard() as u32;
+        let tr = s.trans() as u32;
+        for i in 0..4 {
+            if s.t > cutoffs[i] {
+                runs[i] += 1;
+                hard[i] += h;
+                trans[i] += tr;
+            }
+        }
+    }
+    (runs, hard, trans)
+}
+
+fn count_key_windows(q: Option<&VecDeque<Seen>>, at: i64) -> (u32, u32, u32, u32) {
+    let Some(q) = q else {
+        return (0, 0, 0, 0);
+    };
+    let c7 = at - 7 * DAY;
+    let c21 = at - HORIZON;
+    let (mut t7, mut t21, mut f21, mut n21) = (0u32, 0u32, 0u32, 0u32);
+    for s in q.iter().rev() {
+        if s.t <= c21 {
+            break;
+        }
+        n21 += 1;
+        if s.hard() {
+            f21 += 1;
+        }
+        if s.trans() {
+            t21 += 1;
+            if s.t > c7 {
+                t7 += 1;
+            }
+        }
+    }
+    (t7, t21, f21, n21)
+}
+
+const MAX_HASH_HISTORY: usize = 50_000;
+const MAX_PULL_HISTORY: usize = 5_000;
+
 impl RiskState {
     fn prior(&self) -> u64 {
-        ((self.all.1 * 1000 + 5) / (self.all.0 + 100)).max(1)
+        // Prior strength 100 runs at 25 permille (2.5%) instead of +5 (0.05 permille).
+        ((self.all.1 * 1000 + 2500) / (self.all.0 + 100)).max(1)
     }
 
     /// Move the clock to `at` and take in every result visible by then.
@@ -216,11 +272,13 @@ impl RiskState {
             return;
         }
         self.now = at;
-        self.pending.sort_by(|a, b| a.visible.cmp(&b.visible).then(a.seq.cmp(&b.seq)));
-        let n = self.pending.partition_point(|p| p.visible <= at);
-        let ready: Vec<Pending> = self.pending.drain(..n).collect();
-        for p in ready {
-            self.take(p);
+        if !self.pending.is_empty() {
+            self.pending.sort_by(|a, b| a.visible.cmp(&b.visible).then(a.seq.cmp(&b.seq)));
+            let n = self.pending.partition_point(|p| p.visible <= at);
+            let ready: Vec<Pending> = self.pending.drain(..n).collect();
+            for p in ready {
+                self.take(p);
+            }
         }
         let since = at - HORIZON;
         for map in [&mut self.pre, &mut self.main, &mut self.keys, &mut self.tops] {
@@ -231,6 +289,53 @@ impl RiskState {
             }
             map.retain(|_, q| !q.is_empty());
         }
+        // Keep serialized risk.json bounded over long histories.
+        if self.passed_hash.len() > MAX_HASH_HISTORY {
+            let excess = self.passed_hash.len() - MAX_HASH_HISTORY / 2;
+            let drop: Vec<u64> = self.passed_hash.iter().take(excess).copied().collect();
+            for h in drop {
+                self.passed_hash.remove(&h);
+            }
+        }
+        if self.failed_hash.len() > MAX_HASH_HISTORY {
+            let excess = self.failed_hash.len() - MAX_HASH_HISTORY / 2;
+            let drop: Vec<u64> = self.failed_hash.iter().take(excess).copied().collect();
+            for h in drop {
+                self.failed_hash.remove(&h);
+            }
+        }
+        if self.pulls.len() > MAX_PULL_HISTORY {
+            let excess = self.pulls.len() - MAX_PULL_HISTORY / 2;
+            let drop: Vec<String> = self.pulls.keys().take(excess).cloned().collect();
+            for k in drop {
+                self.pulls.remove(&k);
+            }
+        }
+    }
+
+    /// Incrementally record a live CI outcome into `.gate/risk.json` so live
+    /// serving stays fresh instead of evicting all 21-day windows after training.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_live(&mut self, at: i64, check: &str, hash: &str, passed: bool, is_main: bool, pull: Option<&str>, keys: Vec<String>, meta: &Meta) {
+        self.advance(at);
+        self.seq += 1;
+        let p = Pending {
+            visible: at,
+            seq: self.seq,
+            check: check.to_string(),
+            main: is_main,
+            outcome: if passed { "pass".into() } else { "fail".into() },
+            hash: h64(check, hash),
+            keys,
+            pull: pull.map(str::to_string),
+            author: meta.author,
+            tokens: meta.tokens.clone(),
+            known: true,
+        };
+        if let Some(pr) = pull.filter(|_| !is_main) {
+            self.pulls.entry(pull_key(pr)).or_default().pushes += 1;
+        }
+        self.take(p);
     }
 
     fn take(&mut self, p: Pending) {
@@ -338,18 +443,15 @@ impl RiskState {
         };
         let tops: BTreeSet<&str> = keys.iter().map(|k| top(k)).collect();
         for (check, hash) in checks {
-            let pre = self.pre.get(check);
-            let main = self.main.get(check);
-            let mut c = CheckEvidence::default();
-            for (i, w) in WINDOWS.iter().enumerate() {
-                let since = at - w * DAY;
-                c.pre_fail[i] = count(pre, since, Seen::hard);
-                c.pre_trans[i] = count(pre, since, Seen::trans);
-                c.main_fail[i] = count(main, since, Seen::hard);
-            }
-            for (i, w) in WINDOWS.iter().enumerate() {
-                c.pre_runs[i] = count(pre, at - w * DAY, |_| true);
-            }
+            let (pre_runs, pre_fail, pre_trans) = count_windows(self.pre.get(check), at);
+            let (_, main_fail, _) = count_windows(self.main.get(check), at);
+            let mut c = CheckEvidence {
+                pre_fail,
+                pre_trans,
+                main_fail,
+                pre_runs,
+                ..Default::default()
+            };
             let tot = self.totals.get(check).copied().unwrap_or_default();
             c.total_runs = tot.0 as u32;
             c.total_trans = tot.1 as u32;
@@ -359,8 +461,7 @@ impl RiskState {
             let check_rate = rate(tot.1, tot.0, prior, 50) as u64;
             let fail_rate = rate(tot.2, tot.0, prior, 50) as u64;
             for k in keys {
-                let q = self.keys.get(&joined(check, k));
-                let (t7, t21, f21, n21) = (count(q, at - 7 * DAY, Seen::trans), count(q, at - HORIZON, Seen::trans), count(q, at - HORIZON, Seen::hard), count(q, at - HORIZON, |_| true));
+                let (t7, t21, f21, n21) = count_key_windows(self.keys.get(&joined(check, k)), at);
                 c.key_trans7 += t7;
                 c.key_trans21 += t21;
                 c.key_fail21 += f21;

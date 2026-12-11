@@ -98,19 +98,26 @@ pub struct DiffSummary {
     pub test_files: usize,
     pub doc_files: usize,
     pub config_files: usize,
+    pub ext_count: usize,
     pub keys: Vec<String>,
 }
 
 pub fn summarize(paths: impl IntoIterator<Item = String>) -> DiffSummary {
     let mut d = DiffSummary::default();
     let mut keys = BTreeSet::new();
+    let mut exts = BTreeSet::new();
     for p in paths {
         d.files += 1;
         d.test_files += is_test_path(&p) as usize;
         d.doc_files += is_doc_path(&p) as usize;
         d.config_files += is_config_path(&p) as usize;
+        let e = crate::imports::ext(&p);
+        if !e.is_empty() {
+            exts.insert(e.to_ascii_lowercase());
+        }
         keys.insert(path_key(&p));
     }
+    d.ext_count = exts.len();
     d.keys = keys.into_iter().collect();
     d
 }
@@ -145,11 +152,13 @@ pub fn message_tokens(subject: &str) -> Vec<u32> {
     t.into_iter().take(16).collect()
 }
 
-/// Read `Meta` for `head` against `diff_base`. A field git cannot answer stays at its default.
-pub fn gather_meta(repo: &crate::git::Repo, diff_base: &str, head: &str) -> Meta {
+/// Read `Meta` and commit unix timestamp in a single `git log -1` call.
+pub fn gather_meta_with_time(repo: &crate::git::Repo, diff_base: &str, head: &str) -> (Meta, i64) {
     let mut m = Meta::default();
-    if let Ok(out) = repo.git(&["log", "-1", "--format=%ae%n%s", head]) {
+    let mut at = 0i64;
+    if let Ok(out) = repo.git(&["log", "-1", "--format=%ct%n%ae%n%s", head]) {
         let mut lines = out.lines();
+        at = lines.next().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
         m.author = fnv32(&lines.next().unwrap_or("").trim().to_ascii_lowercase()) % AUTHOR_BUCKETS;
         m.tokens = message_tokens(lines.next().unwrap_or(""));
     }
@@ -161,7 +170,12 @@ pub fn gather_meta(repo: &crate::git::Repo, diff_base: &str, head: &str) -> Meta
             m.lines += a + d;
         }
     }
-    m
+    (m, at)
+}
+
+/// Read `Meta` for `head` against `diff_base`. A field git cannot answer stays at its default.
+pub fn gather_meta(repo: &crate::git::Repo, diff_base: &str, head: &str) -> Meta {
+    gather_meta_with_time(repo, diff_base, head).0
 }
 
 // ---------------------------------------------------------------------------
@@ -209,6 +223,8 @@ pub fn reason_ordinal(code: Code) -> Option<f64> {
         TestImportsChangedFile => 10.0,
         UnmappedFileInScope => 11.0,
         MapFallback => 12.0,
+        TestReadsChangedFile => 13.0,
+        UndeclaredFileRead => 14.0,
         _ => return None,
     })
 }
@@ -219,8 +235,8 @@ pub fn parse_code(s: &str) -> Option<Code> {
 
 /// Features of the evidence ranker (model schema 2). Each one is read from
 /// the decision's own inputs: the diff, the check's facts and the recorded
-/// `Evidence` (see `risk`).
-pub const FEATURES2: [&str; 47] = [
+/// `Evidence` (see `risk`). Includes Machalica/Elsner cardinality & graph signals.
+pub const FEATURES2: [&str; 51] = [
     "checkTransRate", // the check's transitions per pull request run gate saw, smoothed
     "checkFailRate", // the same for failures
     "checkDecayed",  // the failure rate with older results decayed
@@ -248,18 +264,24 @@ pub const FEATURES2: [&str; 47] = [
     // from before gate decided anything): schema 1's `checkRate`,
     // `checkDecayed`, `pathRateMax` and `pathRateMean`.
     "histRate", "histDecayed", "histPathMax", "histPathMean",
+    // Machalica et al. (ICSE 2019) & Elsner et al. (ISSTA 2021) signals:
+    "extCount",       // distinct changed file extensions
+    "affectedChecks", // total affected checks on this commit (target cardinality)
+    "sliceRatio",     // mapped suite selected files / total files (1.0 when whole suite)
+    "minGraphHops",   // minimum dependency/import hop distance from changed files
 ];
 
 /// Feature groups, for ablations.
-pub const GROUPS2: [(&str, &[&str]); 8] = [
+pub const GROUPS2: [(&str, &[&str]); 9] = [
     ("history frozen in the model", &["histRate", "histDecayed", "histPathMax", "histPathMean"]),
     ("windowed check counts", &["checkTransRate", "checkFailRate", "checkDecayed", "preRate7", "preRate21", "preFail1", "preFail3", "preFail7", "preFail21", "preTrans1", "preTrans3", "preTrans7", "preTrans21", "preRuns21", "hoursSinceTrans"]),
     ("main state", &["mainFail1", "mainFail3", "mainFail7", "mainFail21", "mainBroken"]),
     ("per path key", &["keyTrans7", "keyTrans21", "keyFail21", "keyRuns21", "keyRate", "keyFailRate", "topTrans21"]),
     ("same pull request", &["prevPull", "prevSameHash", "pushesBefore", "pullFailing"]),
-    ("change metadata", &["logFiles", "logLines", "pathKeys", "testShare", "docShare", "configShare"]),
+    ("change metadata", &["logFiles", "logLines", "pathKeys", "testShare", "docShare", "configShare", "extCount"]),
     ("author and message", &["authorRate", "tokenRate"]),
     ("layer 1 and cost", &["proximity", "reason", "recentFail", "logMinutes"]),
+    ("graph and cardinality", &["affectedChecks", "sliceRatio", "minGraphHops"]),
 ];
 
 pub fn feature2_index(name: &str) -> Option<usize> {
@@ -273,8 +295,11 @@ pub struct Signals2<'a> {
     pub recent_fail_permille: Option<u32>,
     pub diff: &'a DiffSummary,
     pub billed_seconds: u64,
-    /// The frozen history rates (see the last four `FEATURES2`).
+    /// The frozen history rates (see `hist*` in `FEATURES2`).
     pub hist: [f64; 4],
+    pub affected_checks: Option<u32>,
+    pub slice_ratio: Option<f64>,
+    pub min_graph_hops: Option<u32>,
 }
 
 fn opt_bool(b: Option<bool>) -> f64 {
@@ -330,24 +355,45 @@ pub fn features2(ev: Option<&crate::risk::Evidence>, check: &str, cx: &Signals2)
     v.push(ev.and_then(|e| e.token_rate).map(|r| r as f64 / 1000.0).unwrap_or(MISSING));
     v.push(log2_1p((cx.billed_seconds / 60) as f64));
     v.extend(cx.hist);
+    v.push(cx.diff.ext_count as f64);
+    v.push(cx.affected_checks.map(|a| a as f64).unwrap_or(MISSING));
+    v.push(cx.slice_ratio.unwrap_or(MISSING));
+    v.push(cx.min_graph_hops.map(|h| h as f64).unwrap_or(MISSING));
     debug_assert_eq!(v.len(), FEATURES2.len());
     v
 }
 
 /// Isotonic calibration: (lowest raw probability of a block, observed rate of
-/// the block), ascending. Fit by pool-adjacent-violators.
+/// the block), ascending. Pre-aggregates tied `x` values before Pool-Adjacent-Violators
+/// so tied `(false, true)` observations never produce duplicate-`x` step jumps.
 pub fn fit_isotonic(points: &[(f64, bool, f64)]) -> Vec<[f64; 2]> {
+    if points.is_empty() {
+        return vec![];
+    }
     let mut p: Vec<(f64, bool, f64)> = points.to_vec();
-    p.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
-    // blocks: (start raw, sum y*w, sum w)
+    p.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // Pre-aggregate identical raw scores `x` before PAV.
     let mut blocks: Vec<(f64, f64, f64)> = Vec::new();
     for (x, y, w) in p {
-        blocks.push((x, if y { w } else { 0.0 }, w));
-        while blocks.len() >= 2 {
-            let (a, b) = (blocks[blocks.len() - 2], blocks[blocks.len() - 1]);
+        let kw = if y { w } else { 0.0 };
+        if let Some(last) = blocks.last_mut() {
+            if (last.0 - x).abs() <= 1e-12 {
+                last.1 += kw;
+                last.2 += w;
+                continue;
+            }
+        }
+        blocks.push((x, kw, w));
+    }
+    // Pool adjacent violators over aggregated unique-x blocks.
+    let mut pav: Vec<(f64, f64, f64)> = Vec::with_capacity(blocks.len());
+    for blk in blocks {
+        pav.push(blk);
+        while pav.len() >= 2 {
+            let (a, b) = (pav[pav.len() - 2], pav[pav.len() - 1]);
             if a.1 / a.2 >= b.1 / b.2 {
-                blocks.pop();
-                let last = blocks.last_mut().unwrap();
+                pav.pop();
+                let last = pav.last_mut().unwrap();
                 last.1 += b.1;
                 last.2 += b.2;
             } else {
@@ -355,9 +401,54 @@ pub fn fit_isotonic(points: &[(f64, bool, f64)]) -> Vec<[f64; 2]> {
             }
         }
     }
-    let mut out: Vec<[f64; 2]> = blocks.into_iter().map(|(x, k, n)| [round6(x), round6(k / n)]).collect();
+    let mut out: Vec<[f64; 2]> = pav.into_iter().map(|(x, k, n)| [round6(x), round6(k / n)]).collect();
     if let Some(f) = out.first_mut() {
         f[0] = 0.0;
+    }
+    out
+}
+
+/// Venn-ABERS regularized multiprobability calibration for sparse calibration
+/// windows (Vovk & Petej 2014; arXiv:2502.05676). For each unique raw score
+/// threshold `x`, computes the regularized point `p = p1 / (1 - p0 + p1)`
+/// from inserting a virtual 0 vs virtual 1 observation at `x`, preventing raw
+/// isotonic 0.0/1.0 overfitting on small calibration splits while staying
+/// compatible with `apply_isotonic`.
+pub fn fit_venn_abers(points: &[(f64, bool, f64)]) -> Vec<[f64; 2]> {
+    if points.is_empty() {
+        return vec![];
+    }
+    let base = fit_isotonic(points);
+    // When enough positives exist, standard tied-x PAV is already well-behaved;
+    // when positives are sparse (< 50), Venn-ABERS smooths extreme 0/1 plateaus.
+    let positives = points.iter().filter(|(_, y, _)| *y).count();
+    if positives >= 50 || base.len() <= 1 {
+        return base;
+    }
+    let mut out = Vec::with_capacity(base.len());
+    for (idx, &[x, _]) in base.iter().enumerate() {
+        let probe = if idx == 0 {
+            base.get(1).map(|n| n[0] * 0.5).unwrap_or(x)
+        } else {
+            x
+        };
+        let mut with0 = points.to_vec();
+        with0.push((probe, false, 1.0));
+        let p0 = apply_isotonic(&fit_isotonic(&with0), probe);
+
+        let mut with1 = points.to_vec();
+        with1.push((probe, true, 1.0));
+        let p1 = apply_isotonic(&fit_isotonic(&with1), probe);
+
+        let denom = (1.0 - p0 + p1).max(1e-9);
+        let p = (p1 / denom).clamp(0.0, 1.0);
+        out.push([x, round6(p)]);
+    }
+    // Enforce monotonicity after point-wise Venn-ABERS evaluation.
+    for i in 1..out.len() {
+        if out[i][1] < out[i - 1][1] {
+            out[i][1] = out[i - 1][1];
+        }
     }
     out
 }
@@ -648,8 +739,8 @@ fn grow(tree: &mut Tree, rows: &[usize], depth: usize, bins: &[Vec<u8>], edges: 
     let mut best: Option<(f64, usize, usize, bool)> = None;
     for (f, e) in edges.iter().enumerate() {
         let nb = e.len() + 1;
-        let mut hg = vec![0.0; nb];
-        let mut hh = vec![0.0; nb];
+        let mut hg = [0.0f64; 256];
+        let mut hh = [0.0f64; 256];
         let (mut mg, mut mh) = (0.0, 0.0);
         for &i in rows {
             let b = bins[i][f];
@@ -797,7 +888,18 @@ impl FlakyModel {
     pub fn p(&self, check: &str, touch: Option<Touch>) -> f64 {
         let base = self.checks.get(check).copied().unwrap_or(self.prior);
         match touch {
-            Some(t) => self.touch.get(check).and_then(|m| m.get(t.key())).or_else(|| self.by_touch.get(t.key())).copied().unwrap_or(base),
+            Some(t) => {
+                if let Some(exact) = self.touch.get(check).and_then(|m| m.get(t.key())).copied() {
+                    return exact;
+                }
+                match (self.checks.contains_key(check), self.by_touch.get(t.key()).copied()) {
+                    // Shrink unseen (check, touch) toward both the check's own rate and the touch prior
+                    // instead of discarding per-check history completely.
+                    (true, Some(tp)) => 0.5 * base + 0.5 * tp,
+                    (false, Some(tp)) => tp,
+                    _ => base,
+                }
+            }
             None => base,
         }
     }
@@ -838,7 +940,7 @@ pub struct Model {
     /// Share of total split gain per feature.
     pub importance: BTreeMap<String, f64>,
     pub trained: TrainInfo,
-    /// Schema 2: isotonic calibration of the trees' probability (see `fit_isotonic`).
+    /// Schema 2: isotonic/Venn-ABERS calibration of the trees' probability.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub calibration: Vec<[f64; 2]>,
     /// Schema 2: what a failure found only at the ready tier costs, in billed
@@ -947,19 +1049,38 @@ pub fn formula_score(fail_permille: u32, proximity: u32) -> u32 {
     (fail_permille.min(1000) * 60 / 1000) + proximity * 40 / 100
 }
 
-/// Ranking score of one deferred check for this diff, in thousandths. With a
-/// schema-2 model it is P(the check fails, or newly breaks with a model trained
-/// on transitions), calibrated; with a schema-1
-/// model P(the check fails) rounded to whole percent; without a model, the
-/// formula (also in whole percent, times ten).
-pub fn rank_score(cfg: &crate::config::Config, facts: &Facts, id: &str, hist: Option<Hist>, f: &CheckFacts, evidence: Option<&crate::risk::Evidence>, billed_seconds: u64) -> u32 {
+/// Ranking score using a precomputed `DiffSummary` (avoids rebuilding it per deferred check).
+#[allow(clippy::too_many_arguments)]
+pub fn rank_score_with_diff(
+    cfg: &crate::config::Config,
+    diff: &DiffSummary,
+    affected_checks: u32,
+    id: &str,
+    hist: Option<Hist>,
+    f: &CheckFacts,
+    evidence: Option<&crate::risk::Evidence>,
+    billed_seconds: u64,
+) -> u32 {
     let Some(model) = cfg.model.as_deref() else {
         return formula_score(hist.map(|h| h.fail_permille).unwrap_or(0), f.proximity) * 10;
     };
-    let diff = summarize(facts.changed.iter().map(|c| c.path.clone()));
     if model.schema == 2 {
-        let h = model.features_for(id, &Signals { reason: None, proximity: 0, recent_fail_permille: None, diff: &diff, hours_since_fail: None, prev_pull_failed: None });
-        let cx = Signals2 { reason: f.reason.as_ref().map(|r| r.code), proximity: f.proximity, recent_fail_permille: hist.map(|h| h.fail_permille), diff: &diff, billed_seconds, hist: [h[0], h[1], h[4], h[5]] };
+        let h = model.features_for(id, &Signals { reason: None, proximity: 0, recent_fail_permille: None, diff, hours_since_fail: None, prev_pull_failed: None });
+        let slice_ratio = match (&f.files, f.files_total) {
+            (Some(sel), Some(tot)) if tot > 0 => Some(sel.len() as f64 / tot as f64),
+            _ => Some(1.0),
+        };
+        let cx = Signals2 {
+            reason: f.reason.as_ref().map(|r| r.code),
+            proximity: f.proximity,
+            recent_fail_permille: hist.map(|h| h.fail_permille),
+            diff,
+            billed_seconds,
+            hist: [h[0], h[1], h[4], h[5]],
+            affected_checks: Some(affected_checks),
+            slice_ratio,
+            min_graph_hops: f.min_graph_hops,
+        };
         let p = model.prob(&features2(evidence, id, &cx));
         return ((p * 1000.0) + 0.5).floor().clamp(0.0, 1000.0) as u32;
     }
@@ -967,13 +1088,19 @@ pub fn rank_score(cfg: &crate::config::Config, facts: &Facts, id: &str, hist: Op
         reason: f.reason.as_ref().map(|r| r.code),
         proximity: f.proximity,
         recent_fail_permille: hist.map(|h| h.fail_permille),
-        diff: &diff,
+        diff,
         hours_since_fail: None,
         prev_pull_failed: None,
     };
     let p = model.prob(&model.features_for(id, &cx));
-    // Rounded through integers so the record holds the same digits everywhere.
     ((p * 100.0) + 0.5).floor().clamp(0.0, 100.0) as u32 * 10
+}
+
+/// Ranking score of one deferred check for this diff, in thousandths.
+pub fn rank_score(cfg: &crate::config::Config, facts: &Facts, id: &str, hist: Option<Hist>, f: &CheckFacts, evidence: Option<&crate::risk::Evidence>, billed_seconds: u64) -> u32 {
+    let diff = summarize(facts.changed.iter().map(|c| c.path.clone()));
+    let affected_checks = facts.checks.values().filter(|cf| cf.reason.is_some()).count() as u32;
+    rank_score_with_diff(cfg, &diff, affected_checks, id, hist, f, evidence, billed_seconds)
 }
 
 /// P(a failure of this check would be flaky), in hundredths, when a model is present.

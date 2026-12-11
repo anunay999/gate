@@ -112,7 +112,15 @@ impl Tracker {
 
     fn features(&self, row: &Row, diff: &DiffSummary, dynamic: bool) -> [f64; 13] {
         let stats = self.stats(&row.check);
-        let paths = self.paths(&row.check);
+        let base = stats.as_ref().map(|c| c.rate).unwrap_or_else(|| self.prior());
+        let mut paths: BTreeMap<String, f64> = BTreeMap::new();
+        if let Some(s) = self.checks.get(&row.check) {
+            for k in &diff.keys {
+                if let Some((n, f)) = s.keys.get(k) {
+                    paths.insert(k.clone(), (f + PATH_M * base) / (n + PATH_M));
+                }
+            }
+        }
         let reason = row.reason.as_deref().and_then(parse_code);
         let cx = Signals {
             reason,
@@ -186,7 +194,7 @@ pub fn build(mut rows: Vec<Row>, dynamic: bool) -> Dataset {
         let unit = unit_time.len();
         unit_time.push(rows[i].t);
         ready_units.push(rows[i].tier == "ready");
-        let diff = DiffSummary { files: rows[i].files, test_files: rows[i].test_files, doc_files: rows[i].doc_files, config_files: rows[i].config_files, keys: rows[i].keys.clone() };
+        let diff = DiffSummary { files: rows[i].files, test_files: rows[i].test_files, doc_files: rows[i].doc_files, config_files: rows[i].config_files, ext_count: 0, keys: rows[i].keys.clone() };
         for r in &rows[i..j] {
             let Some(outcome) = r.outcome.as_deref() else { continue };
             let any_fail = outcome != "pass";
@@ -617,6 +625,7 @@ pub fn read_rows(path: &std::path::Path) -> Result<Vec<Row>> {
 
 const DAY: i64 = 86_400;
 
+#[derive(Clone)]
 pub struct Options2 {
     pub split: f64,
     pub params: Params,
@@ -636,11 +645,25 @@ pub struct Options2 {
     pub all_results: bool,
     /// Train on the deferred candidates only, not on every affected check.
     pub deferred_only: bool,
+    /// Exclude the most recent N days before the training cutoff from training
+    /// labels (Google TAP 2025: gives intermittent flakes time to resolve).
+    pub label_lag_days: i64,
 }
 
 impl Default for Options2 {
     fn default() -> Self {
-        Options2 { split: 0.6, params: Params::default(), transitions: false, window_days: Some(21), neg_rate: 1.0, drop: Vec::new(), ablations: false, all_results: false, deferred_only: true }
+        Options2 {
+            split: 0.6,
+            params: Params::default(),
+            transitions: false,
+            window_days: Some(21),
+            neg_rate: 1.0,
+            drop: Vec::new(),
+            ablations: false,
+            all_results: false,
+            deferred_only: true,
+            label_lag_days: 0,
+        }
     }
 }
 
@@ -720,7 +743,8 @@ pub fn build2(mut rows: Vec<Row>, all_results: bool, freeze: Option<usize>) -> D
         let full: f64 = rows[i..j].iter().filter(|r| r.reason.is_some()).map(minutes_of).sum();
         let push: f64 = rows[i..j].iter().filter(|r| r.push).map(minutes_of).sum();
         d.unit_minutes.push((full, push));
-        let diff = DiffSummary { files: r0.files, test_files: r0.test_files, doc_files: r0.doc_files, config_files: r0.config_files, keys: r0.keys.clone() };
+        let diff = DiffSummary { files: r0.files, test_files: r0.test_files, doc_files: r0.doc_files, config_files: r0.config_files, ext_count: 0, keys: r0.keys.clone() };
+        let affected_count = rows[i..j].iter().filter(|r| r.reason.is_some()).count() as u32;
         state.advance(r0.t);
         let meta = crate::predict::Meta { author: r0.author, tokens: r0.tokens.clone(), lines: r0.lines };
         let cands: Vec<(String, String)> = rows[i..j].iter().filter(|r| r.reason.is_some()).map(|r| (r.check.clone(), r.hash.clone())).collect();
@@ -739,13 +763,29 @@ pub fn build2(mut rows: Vec<Row>, all_results: bool, freeze: Option<usize>) -> D
             let reason = r.reason.as_deref().and_then(parse_code);
             let x1 = old.features(r, &diff, false);
             let h = frozen.as_ref().map(|f| f.features(r, &diff, false)).unwrap_or(x1);
-            let x = features2(Some(&ev), &r.check, &Signals2 { reason, proximity: r.proximity, recent_fail_permille: Some(r.hist_fail), diff: &diff, billed_seconds: if r.billed > 0 { r.billed } else { r.est_seconds }, hist: [h[0], h[1], h[4], h[5]] });
+            let mut x1f = h;
+            x1f[3] = x1[3];
+            let x = features2(
+                Some(&ev),
+                &r.check,
+                &Signals2 {
+                    reason,
+                    proximity: r.proximity,
+                    recent_fail_permille: Some(r.hist_fail),
+                    diff: &diff,
+                    billed_seconds: if r.billed > 0 { r.billed } else { r.est_seconds },
+                    hist: [h[0], h[1], h[4], h[5]],
+                    affected_checks: Some(affected_count),
+                    slice_ratio: None,
+                    min_graph_hops: None,
+                },
+            );
             d.examples.push(Example2 {
                 unit,
                 check: r.check.clone(),
                 x,
                 x1,
-                x1f: frozen.as_ref().map(|f| { let mut v = f.features(r, &diff, false); v[3] = x1[3]; v }).unwrap_or(x1),
+                x1f,
                 fail,
                 trans,
                 deferred: r.deferred,
@@ -799,13 +839,26 @@ impl Fitted {
     }
 }
 
-/// Fit on units in [from, valid) and calibrate on [valid, to).
+/// Fit on units in [from, valid), early-stop on the first half of [valid, to),
+/// and fit Venn-ABERS / tied-x isotonic calibration on the disjoint second half
+/// so early-stopping selection never leaks optimism into calibration.
 fn fit2(d: &Dataset2, o: &Options2, from: usize, valid: usize, to: usize) -> Fitted {
     let label = |e: &Example2| if o.transitions { e.trans } else { e.fail };
+    let to_eff = if o.label_lag_days > 0 && to > from + 2 {
+        let end_t = d.unit_time[to - 1] - o.label_lag_days * DAY;
+        let lagged = d.unit_time[from..to].partition_point(|t| *t <= end_t) + from;
+        if lagged > valid { lagged } else { to }
+    } else {
+        to
+    };
     let pool: Vec<&Example2> = d.examples.iter().filter(|e| e.ready && e.affected && (e.deferred || !o.deferred_only)).collect();
     let keep = |e: &Example2| label(e) || o.neg_rate >= 1.0 || (crate::predict::fnv32(&format!("{}:{}", e.unit, e.check)) as f64 / u32::MAX as f64) < o.neg_rate;
     let fit: Vec<&Example2> = pool.iter().copied().filter(|e| e.unit >= from && e.unit < valid && keep(e)).collect();
-    let val: Vec<&Example2> = pool.iter().copied().filter(|e| e.unit >= valid && e.unit < to).collect();
+    // Split [valid, to_eff) into disjoint early-stopping [valid, cal_cut) and calibration [cal_cut, to_eff)
+    let span = to_eff.saturating_sub(valid);
+    let cal_cut = if span >= 4 { valid + span / 2 } else { valid };
+    let val: Vec<&Example2> = pool.iter().copied().filter(|e| e.unit >= valid && e.unit < cal_cut).collect();
+    let cal: Vec<&Example2> = pool.iter().copied().filter(|e| e.unit >= cal_cut && e.unit < to_eff).collect();
     let w_neg = 1.0 / o.neg_rate.clamp(1e-3, 1.0);
     let x: Vec<Vec<f64>> = fit.iter().map(|e| mask2(&e.x, &o.drop)).collect();
     let y: Vec<bool> = fit.iter().map(|e| label(e)).collect();
@@ -814,8 +867,9 @@ fn fit2(d: &Dataset2, o: &Options2, from: usize, valid: usize, to: usize) -> Fit
     let vy: Vec<bool> = val.iter().map(|e| label(e)).collect();
     let vw = vec![1.0; val.len()];
     let booster = if val.is_empty() { train(&x, &y, &w, &o.params, None) } else { train(&x, &y, &w, &o.params, Some((&vx, &vy, &vw))) };
-    let points: Vec<(f64, bool, f64)> = vx.iter().zip(&vy).map(|(x, y)| (booster.prob(x), *y, 1.0)).collect();
-    let calibration = fit_isotonic(&points);
+    let cal_rows = if cal.is_empty() { &val } else { &cal };
+    let points: Vec<(f64, bool, f64)> = cal_rows.iter().map(|e| (booster.prob(&mask2(&e.x, &o.drop)), label(e), 1.0)).collect();
+    let calibration = crate::predict::fit_venn_abers(&points);
     Fitted { booster, calibration, rows: fit.len(), positives: y.iter().filter(|l| **l).count() }
 }
 
@@ -1072,32 +1126,59 @@ pub fn run2(rows: Vec<Row>, o: &Options2) -> Result<(Model, Model, Eval2, crate:
     let mut ablations = Vec::new();
     if o.ablations {
         let base = |f: &dyn Fn(&mut Options2)| {
-            let mut x = Options2 { split: o.split, params: o.params.clone(), transitions: o.transitions, window_days: o.window_days, neg_rate: o.neg_rate, drop: o.drop.clone(), ablations: false, all_results: false, deferred_only: o.deferred_only };
+            let mut x = o.clone();
+            x.ablations = false;
+            x.all_results = false;
             f(&mut x);
             x
         };
-        ablations.push(ablate(&d, &t, &base(&|_| {}), cut, late, "shipped settings"));
-        ablations.push(ablate(&d, &t, &base(&|x| x.deferred_only = !x.deferred_only), cut, late, if o.deferred_only { "trained on every affected check" } else { "trained on deferred checks only" }));
-        ablations.push(ablate(&d, &t, &base(&|x| x.transitions = !x.transitions), cut, late, if o.transitions { "failure label instead" } else { "transition label instead" }));
+        let mut specs: Vec<(String, Options2)> = Vec::new();
+        specs.push(("shipped settings".into(), base(&|_| {})));
+        specs.push((
+            if o.deferred_only { "trained on every affected check" } else { "trained on deferred checks only" }.into(),
+            base(&|x| x.deferred_only = !x.deferred_only),
+        ));
+        specs.push((
+            if o.transitions { "failure label instead" } else { "transition label instead" }.into(),
+            base(&|x| x.transitions = !x.transitions),
+        ));
         for w in [Some(7), Some(14), Some(21), None] {
             if w != o.window_days {
-                ablations.push(ablate(&d, &t, &base(&|x| x.window_days = w), cut, late, &format!("training window {}", w.map(|w| format!("{w} days")).unwrap_or("all".into()))));
+                specs.push((format!("training window {}", w.map(|w| format!("{w} days")).unwrap_or("all".into())), base(&|x| x.window_days = w)));
             }
         }
         for r in [0.3, 0.1] {
-            ablations.push(ablate(&d, &t, &base(&|x| x.neg_rate = r), cut, late, &format!("negatives kept {:.0}%", r * 100.0)));
+            specs.push((format!("negatives kept {:.0}%", r * 100.0), base(&|x| x.neg_rate = r)));
         }
+        for (g, names) in GROUPS2 {
+            specs.push((format!("without {g}"), base(&|x| x.drop.extend(names.iter().map(|s| s.to_string())))));
+        }
+        for (g, names) in GROUPS2 {
+            let only: Vec<String> = FEATURES2.iter().filter(|f| !names.contains(f)).map(|s| s.to_string()).collect();
+            specs.push((format!("only {g}"), base(&|x| x.drop = only.clone())));
+        }
+        // Run independent ablation fits in parallel while preserving deterministic output order.
+        let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).min(specs.len().max(1));
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let results: std::sync::Mutex<Vec<(usize, Ablation)>> = std::sync::Mutex::new(Vec::with_capacity(specs.len()));
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                let (specs, d, t, next, results) = (&specs, &d, &t, &next, &results);
+                s.spawn(move || loop {
+                    let idx = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let Some((name, opt)) = specs.get(idx) else { break };
+                    let ab = ablate(d, t, opt, cut, late, name);
+                    results.lock().unwrap().push((idx, ab));
+                });
+            }
+        });
+        let mut ordered = results.into_inner().unwrap();
+        ordered.sort_by_key(|(idx, _)| *idx);
+        ablations.extend(ordered.into_iter().map(|(_, a)| a));
         {
             let d_all = build2(rows.clone(), true, Some(cut));
             let t_all = test_set(&d_all, cut);
             ablations.push(ablate(&d_all, &t_all, &base(&|_| {}), cut, late, "counts from every CI result (not servable)"));
-        }
-        for (g, names) in GROUPS2 {
-            ablations.push(ablate(&d, &t, &base(&|x| x.drop.extend(names.iter().map(|s| s.to_string()))), cut, late, &format!("without {g}")));
-        }
-        for (g, names) in GROUPS2 {
-            let only: Vec<String> = FEATURES2.iter().filter(|f| !names.contains(f)).map(|s| s.to_string()).collect();
-            ablations.push(ablate(&d, &t, &base(&|x| x.drop = only.clone()), cut, late, &format!("only {g}")));
         }
     }
     let eval = Eval2 {
@@ -1127,7 +1208,7 @@ pub fn run2(rows: Vec<Row>, o: &Options2) -> Result<(Model, Model, Eval2, crate:
     // The model to ship: the same recipe on the latest window, calibrated on its last fifth.
     let from_all = window_start(&d, n - 1, o.window_days);
     let valid_all = n - (n - from_all) / 5;
-    let ship_opts = Options2 { split: o.split, params: Params { trees: f.booster.trees.len().max(1), ..o.params.clone() }, transitions: o.transitions, window_days: o.window_days, neg_rate: o.neg_rate, drop: o.drop.clone(), ablations: false, all_results: false, deferred_only: o.deferred_only };
+    let ship_opts = Options2 { params: Params { trees: f.booster.trees.len().max(1), ..o.params.clone() }, ablations: false, all_results: false, ..o.clone() };
     let ship = fit2(&d, &ship_opts, from_all, valid_all, n);
     let model = assemble(&d, o, ship, &d.tracker, late_cost(&d, n).0, (from_all, n - 1))?;
     // The model the evaluation measured, for a replay whose held-out period it never saw.
@@ -1140,7 +1221,7 @@ fn assemble(d: &Dataset2, o: &Options2, f: Fitted, tables: &Tracker, late: f64, 
     let flaky = FlakyModel::fit(&d.failures.iter().filter(|x| x.0 <= span.1).map(|x| (x.1.clone(), x.2, x.3)).collect::<Vec<_>>());
     let mut booster = f.booster;
     booster.gain = booster.gain.iter().map(|g| round6(*g)).collect();
-    let (prior, checks, paths) = frozen_tables(tables, &FlakyModel::default());
+    let (prior, checks, paths) = frozen_tables(tables, &flaky);
     Model::parse(
         serde_json::to_string(&serde_json::json!({
             "schema": 2,

@@ -2,12 +2,14 @@
 //! long each took and whether it failed. Replay uses it to bill a slice of a
 //! suite and to tell whether a failing test file was inside the slice.
 //!
-//! Reads the default reporters of Jest (`PASS path`), Vitest (`✓ path (n tests) 12ms`)
-//! and bun test (a `path:` header, then `(pass) name [12.00ms]`), and JUnit XML.
+//! Reads the default reporters of Jest (`PASS path`), Vitest (`✓ path (n tests) 12ms`),
+//! bun test (a `path:` header, then `(pass) name [12.00ms]`), pytest (`PASSED path::test`,
+//! `path::test FAILED`, `path ..F`), and JUnit XML.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::BufRead;
+use std::sync::OnceLock;
 
 /// One row of `tests.jsonl`. A file row has `file`; the job's own row has
 /// `phase`: wall seconds of the steps that printed test results.
@@ -53,6 +55,7 @@ impl Parsed {
 }
 
 const TEST_EXT: &str = r"[\w@./()\[\]+-]+\.(?:[cm]?[jt]sx?|py)";
+const PY_EXT: &str = r"[\w@./()\[\]+-]+\.py";
 
 struct Patterns {
     jest: regex::Regex,
@@ -60,16 +63,28 @@ struct Patterns {
     vitest_fail: regex::Regex,
     bun_file: regex::Regex,
     bun_case: regex::Regex,
+    pytest_status_first: regex::Regex,
+    pytest_status_last: regex::Regex,
+    pytest_dots: regex::Regex,
 }
 
+static PATTERNS: OnceLock<Patterns> = OnceLock::new();
+
 impl Patterns {
+    fn get() -> &'static Patterns {
+        PATTERNS.get_or_init(Patterns::new)
+    }
+
     fn new() -> Patterns {
         Patterns {
-            jest: regex::Regex::new(&format!(r"(?:^|\s)(PASS|FAIL)\s+(?:\S+\s+)??({TEST_EXT})(?:\s+\(\d+(?:\.\d+)?\s*m?s\))?\s*$")).unwrap(),
+            jest: regex::Regex::new(&format!(r"(?:^|\s)(PASS|FAIL)\s+(?:\S+\s+)??({TEST_EXT})(?:\s+\((\d+(?:\.\d+)?)\s*(ms|s)\))?\s*$")).unwrap(),
             vitest: regex::Regex::new(&format!(r"(?:^|\s)(✓|×|❯|✗)\s+({TEST_EXT})\s+\((\d+) tests?([^)]*)\)(?:\s+(\d+(?:\.\d+)?)(ms|s))?")).unwrap(),
             vitest_fail: regex::Regex::new(&format!(r"(?:^|\s)FAIL\s+({TEST_EXT})\s+>")).unwrap(),
             bun_file: regex::Regex::new(&format!(r"^({TEST_EXT}):$")).unwrap(),
             bun_case: regex::Regex::new(r"^\((pass|fail)\) .*\[(\d+(?:\.\d+)?)(ms|s)\]\s*$").unwrap(),
+            pytest_status_first: regex::Regex::new(&format!(r"^(PASSED|FAILED|ERROR)\s+({PY_EXT})::(.+?)(?:\s+-\s+.*)?$")).unwrap(),
+            pytest_status_last: regex::Regex::new(&format!(r"^({PY_EXT})::(.+?)\s+(PASSED|FAILED|ERROR)(?:\s+\[\s*\d+%\])?\s*$")).unwrap(),
+            pytest_dots: regex::Regex::new(&format!(r"^({PY_EXT})\s+([.FEesxX]+)(?:\s+\[\s*\d+%\])?\s*$")).unwrap(),
         }
     }
 }
@@ -103,11 +118,11 @@ fn strip_ansi(s: &str) -> String {
     out
 }
 
-/// Read a job log line by line. Jest prints no duration for most files, so
-/// a Jest file's seconds are the wall time since the previous result line:
-/// in proportion to its share of the run, which is what billing a slice needs.
+/// Read a job log line by line. Jest prints durations only for slow files
+/// (e.g. `(6.1 s)` / `(450 ms)`); when absent (and for pytest), a file's
+/// seconds fall back to the wall time since the previous result line.
 pub fn parse<R: BufRead>(log: R) -> Parsed {
-    let p = Patterns::new();
+    let p = Patterns::get();
     let mut files: BTreeMap<String, (usize, f64, bool)> = BTreeMap::new();
     let add = |files: &mut BTreeMap<String, (usize, f64, bool)>, file: &str, secs: f64, failed: bool| {
         let n = files.len();
@@ -119,6 +134,8 @@ pub fn parse<R: BufRead>(log: R) -> Parsed {
     let mut steps: Vec<(f64, bool)> = Vec::new();
     let (mut last_ts, mut prev_result): (f64, Option<f64>) = (0.0, None);
     let mut bun_file: Option<String> = None;
+    let mut pytest_cases: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut pytest_dot_files: BTreeSet<String> = BTreeSet::new();
     let mut buf = Vec::new();
     let mut reader = log;
     loop {
@@ -136,6 +153,8 @@ pub fn parse<R: BufRead>(log: R) -> Parsed {
             steps.push((last_ts, false));
             prev_result = None;
             bun_file = None;
+            pytest_cases.clear();
+            pytest_dot_files.clear();
             continue;
         }
         let mut line = strip_ansi(rest.strip_prefix("##[group]").unwrap_or(rest));
@@ -169,12 +188,50 @@ pub fn parse<R: BufRead>(log: R) -> Parsed {
             let file = c[2].to_string();
             // The summary repeats failing files; only the first line is the run's.
             if !files.contains_key(&file) {
+                let printed = c.get(3).and_then(|v| {
+                    let n = v.as_str().parse::<f64>().ok()?;
+                    let unit = c.get(4).map(|u| u.as_str()).unwrap_or("s");
+                    Some(if unit == "ms" { n / 1000.0 } else { n })
+                });
                 let start = prev_result.or(steps.last().map(|s| s.0)).unwrap_or(last_ts);
-                add(&mut files, &file, (last_ts - start).max(0.0), &c[1] == "FAIL");
+                let secs = printed.unwrap_or_else(|| (last_ts - start).max(0.0));
+                add(&mut files, &file, secs, &c[1] == "FAIL");
                 prev_result = Some(last_ts);
             } else if &c[1] == "FAIL" {
                 add(&mut files, &file, 0.0, true);
             }
+            result = true;
+        } else if let Some(c) = p.pytest_status_first.captures(line) {
+            let failed = &c[1] != "PASSED";
+            let file = c[2].to_string();
+            let case = c[3].trim().to_string();
+            if pytest_dot_files.contains(&file) || !pytest_cases.insert((file.clone(), case)) {
+                add(&mut files, &file, 0.0, failed);
+            } else {
+                let start = prev_result.or(steps.last().map(|s| s.0)).unwrap_or(last_ts);
+                add(&mut files, &file, (last_ts - start).max(0.0), failed);
+                prev_result = Some(last_ts);
+            }
+            result = true;
+        } else if let Some(c) = p.pytest_status_last.captures(line) {
+            let file = c[1].to_string();
+            let case = c[2].trim().to_string();
+            let failed = &c[3] != "PASSED";
+            if pytest_dot_files.contains(&file) || !pytest_cases.insert((file.clone(), case)) {
+                add(&mut files, &file, 0.0, failed);
+            } else {
+                let start = prev_result.or(steps.last().map(|s| s.0)).unwrap_or(last_ts);
+                add(&mut files, &file, (last_ts - start).max(0.0), failed);
+                prev_result = Some(last_ts);
+            }
+            result = true;
+        } else if let Some(c) = p.pytest_dots.captures(line) {
+            let file = c[1].to_string();
+            let failed = c[2].contains(['F', 'E']);
+            let start = prev_result.or(steps.last().map(|s| s.0)).unwrap_or(last_ts);
+            pytest_dot_files.insert(file.clone());
+            add(&mut files, &file, (last_ts - start).max(0.0), failed);
+            prev_result = Some(last_ts);
             result = true;
         }
         if result {
@@ -250,13 +307,25 @@ mod tests {
 2026-01-01T00:00:10.0000000Z PASS tests/a.test.ts
 2026-01-01T00:00:12.5000000Z PASS tests/b/c.test.tsx (6.1 s)
 2026-01-01T00:00:13.0000000Z FAIL tests/d.test.ts
+2026-01-01T00:00:13.2000000Z PASS tests/e.test.ts (450 ms)
 2026-01-01T00:00:14.0000000Z Summary of all failing tests
 2026-01-01T00:00:14.0000000Z FAIL tests/d.test.ts
 2026-01-01T00:00:15.0000000Z ##[group]Run '/job_completed.sh'
 2026-01-01T00:00:16.0000000Z done
 ";
         let p = parse(log.as_bytes());
-        assert_eq!(p.files, vec![("tests/a.test.ts".into(), 10.0, false), ("tests/b/c.test.tsx".into(), 2.5, false), ("tests/d.test.ts".into(), 0.5, true)]);
+        // Jest only prints `(6.1 s)` / `(450 ms)` when it reports an explicit per-file duration;
+        // using that printed value is more accurate than the inter-line wall delta (e.g. 6.1s vs 2.5s
+        // under parallel workers), while files without a printed duration fall back to wall delta.
+        assert_eq!(
+            p.files,
+            vec![
+                ("tests/a.test.ts".into(), 10.0, false),
+                ("tests/b/c.test.tsx".into(), 6.1, false),
+                ("tests/d.test.ts".into(), 0.5, true),
+                ("tests/e.test.ts".into(), 0.45, false),
+            ]
+        );
         assert_eq!(p.phase, 15.0);
     }
 
@@ -280,6 +349,33 @@ mod tests {
         assert_eq!(p.files[2].0, "tests/access.integration.test.ts");
         assert!((p.files[2].1 - 1.55).abs() < 1e-9 && p.files[2].2);
         assert_eq!(p.phase, 10.0);
+    }
+
+    #[test]
+    fn pytest_verbose_summary_and_dot_formats_are_parsed() {
+        let log = "\
+2026-01-01T00:00:00.0000000Z ##[group]Run pytest -v
+2026-01-01T00:00:01.0000000Z PASSED tests/test_math.py::test_add
+2026-01-01T00:00:03.0000000Z FAILED tests/test_math.py::test_sub - AssertionError: 1 != 2
+2026-01-01T00:00:04.5000000Z tests/test_api.py::test_ok PASSED [100%]
+2026-01-01T00:00:05.0000000Z FAILED tests/test_math.py::test_sub - AssertionError: 1 != 2
+2026-01-01T00:00:06.0000000Z ##[group]Run pytest
+2026-01-01T00:00:08.0000000Z tests/test_dots.py ..F [ 60%]
+2026-01-01T00:00:10.0000000Z tests/test_ok.py .. [100%]
+2026-01-01T00:00:11.0000000Z FAILED tests/test_dots.py::test_broken
+2026-01-01T00:00:12.0000000Z ##[group]Run cleanup
+";
+        let p = parse(log.as_bytes());
+        assert_eq!(
+            p.files,
+            vec![
+                ("tests/test_math.py".into(), 3.0, true),
+                ("tests/test_api.py".into(), 1.5, false),
+                ("tests/test_dots.py".into(), 2.0, true),
+                ("tests/test_ok.py".into(), 2.0, false),
+            ]
+        );
+        assert_eq!(p.phase, 12.0);
     }
 
     #[test]

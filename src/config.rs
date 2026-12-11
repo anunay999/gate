@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-pub const ENGINE: &str = "gate/0.3";
+pub const ENGINE: &str = "gate/0.4";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -69,6 +69,33 @@ pub enum Mode {
     Shadow,
 }
 
+/// An explicit, code-reviewed quarantine entry for a flaky test file or case.
+/// Quarantined tests still execute in a non-blocking lane so regressions and
+/// recovery remain observable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct QuarantineEntry {
+    /// Test file path or test case name.
+    pub test: String,
+    /// Reason and tracking issue.
+    pub why: String,
+    /// Optional commit SHA where a fix landed: PRs whose merge-base predates
+    /// this commit stay in a grace window instead of re-triggering alerts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixed_in: Option<String>,
+    /// Optional expiry date (YYYY-MM-DD) after which `gate diagnose` flags it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires: Option<String>,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+fn is_zero_u32(n: &u32) -> bool {
+    *n == 0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Check {
@@ -126,6 +153,16 @@ pub struct Check {
     /// Timings file key and test file glob, for time-based shards.
     #[serde(default)]
     pub shard_files: Vec<String>,
+    /// Opt-in semantic content hashing (comments/whitespace/docstrings ignored
+    /// for code files; fails open to raw blob hashes on parse uncertainty).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub semantic_hash: bool,
+    /// Opt-in static symbol & barrel-file refinement for mapped suites (HyRTS/NameRTS).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub symbol_map: bool,
+    /// Explicit, reviewed quarantine entries (run non-blockingly, never silently skipped).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quarantine: Vec<QuarantineEntry>,
 }
 
 fn default_from() -> Tier {
@@ -145,7 +182,7 @@ fn sixty() -> u64 {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProjectDecl {
     pub root: String,
-    /// "ts" or "python".
+    /// "ts", "python", "rust", or "go".
     #[serde(default)]
     pub lang: Option<String>,
     #[serde(default)]
@@ -199,6 +236,10 @@ pub struct Ranking {
     /// tier costs. Unset: the model's value, derived from history by `gate train`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub late_cost_minutes: Option<u64>,
+    /// Deterministic exploration rate in permille (e.g. 50 = 5%) to run deferred
+    /// checks at push and prevent selective-feedback bias in RiskState.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub explore_permille: u32,
 }
 fn default_min_score() -> u32 {
     50
@@ -212,6 +253,22 @@ pub struct RequiredCheck {
     /// Check ids, or prefixes ending in `*`, this gate covers. Empty covers all.
     #[serde(default)]
     pub checks: Vec<String>,
+}
+
+/// How CI persists the ledger across runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum LedgerBackend {
+    /// GitHub Actions cache (default) with snapshot artifact bundling.
+    #[default]
+    Cache,
+    /// Orphan git ref (`refs/gate/ledger`) with commutative union-merge for
+    /// cross-PR and merge_group ledger hits with zero external infra.
+    GitRef,
+}
+
+fn is_default_ledger_backend(b: &LedgerBackend) -> bool {
+    *b == LedgerBackend::Cache
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -270,6 +327,18 @@ pub struct Config {
     /// How CI gets the gate binary: `uses <action>@<ref>`, or a shell command.
     #[serde(default = "default_install")]
     pub install: String,
+    /// How CI persists `.gate/ledger.jsonl` (`cache` or `git-ref`).
+    #[serde(default, skip_serializing_if = "is_default_ledger_backend")]
+    pub ledger_backend: LedgerBackend,
+    /// Optional duration threshold (seconds): short checks sharing a runner &
+    /// service profile are bin-packed into batched CI jobs to avoid runner-boot
+    /// and 1-minute billing rounding overhead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_seconds: Option<u64>,
+    /// Evaluate `ci.config.json` from the base branch on pull requests so PRs
+    /// cannot weaken the rules judging them.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub base_config: bool,
     /// The trained ranking model (`.gate/model.json`), when one is committed.
     /// Not part of the config text; its file hash is part of the policy hash.
     #[serde(skip)]
