@@ -312,6 +312,11 @@ pub struct Config {
     /// on the whole project that owns the path.
     #[serde(default)]
     pub generated: Vec<String>,
+    /// Build output (a glob) -> the committed files it is built from. An import
+    /// of a matching output follows those files instead of the whole project.
+    /// If any listed pattern matches no file, the whole project is used.
+    #[serde(default)]
+    pub generated_sources: BTreeMap<String, Vec<String>>,
     /// Step names whose failure is infrastructure, not a test result.
     #[serde(default)]
     pub ci_infra_steps: Vec<String>,
