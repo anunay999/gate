@@ -1066,18 +1066,19 @@ fn real_main() -> Result<()> {
         }
         Cmd::Verify { artifacts, head, name, write_ledger, no_fail, summary } => {
             let cfg = load_config(&cli)?;
-            let problems = verify(&cli, &cfg, artifacts, head, name.as_deref(), *write_ledger, *no_fail, *summary)?;
-            if problems.is_empty() {
+            let (problems, waiting) = verify(&cli, &cfg, artifacts, head, name.as_deref(), *write_ledger, *no_fail, *summary)?;
+            if problems.is_empty() && waiting.is_empty() {
                 println!("gate: {} · every required check passed or was a verified hit", name.as_deref().unwrap_or("all checks"));
                 return Ok(());
             }
-            for p in &problems {
+            for p in problems.iter().chain(&waiting) {
                 eprintln!("gate: {p}");
             }
             if *no_fail {
                 return Ok(());
             }
-            std::process::exit(1);
+            // 3: nothing failed, the record only waits for the ready tier (a draft).
+            std::process::exit(if problems.is_empty() { 3 } else { 1 });
         }
         Cmd::Generate { check } => {
             let cfg = load_config(&cli)?;
@@ -1649,17 +1650,19 @@ fn valid_shard_index(shard: &str, expected_total: u32) -> Option<u32> {
     }
 }
 
-/// Problems that keep the gate closed. Empty means it may open.
+/// What keeps the gate closed: problems, and what only waits for the ready
+/// tier (a draft's record). Both empty means it may open.
 #[allow(clippy::too_many_arguments)]
-fn verify(cli: &Cli, cfg: &Config, artifacts: &Path, head: &str, name: Option<&str>, write_ledger: bool, no_fail: bool, summary: bool) -> Result<Vec<String>> {
+fn verify(cli: &Cli, cfg: &Config, artifacts: &Path, head: &str, name: Option<&str>, write_ledger: bool, no_fail: bool, summary: bool) -> Result<(Vec<String>, Vec<String>)> {
     let Some(path) = find_record(artifacts) else {
-        return Ok(vec![format!("no decision record for {head}: the plan job did not finish, so nothing is proven")]);
+        return Ok((vec![format!("no decision record for {head}: the plan job did not finish, so nothing is proven")], Vec::new()));
     };
     let record: Record = serde_json::from_str(&std::fs::read_to_string(&path)?)?;
     if summary {
         append_github_summary(&record)?;
     }
     let mut problems = Vec::new();
+    let mut waiting = Vec::new();
     if record.inputs.head != head {
         problems.push(format!("the decision record is for {}, not for the head {head}", record.inputs.head));
     }
@@ -1667,7 +1670,7 @@ fn verify(cli: &Cli, cfg: &Config, artifacts: &Path, head: &str, name: Option<&s
         problems.push("the decision record was made under a different policy than this commit's config".to_string());
     }
     if !no_fail && record.inputs.tier < Tier::Ready {
-        problems.push(format!(
+        waiting.push(format!(
             "decision record tier is '{}', below 'ready' (draft/push runs cannot satisfy required checks)",
             record.inputs.tier.as_str()
         ));
@@ -1732,7 +1735,8 @@ fn verify(cli: &Cli, cfg: &Config, artifacts: &Path, head: &str, name: Option<&s
     }
     for skip in record.skipped.iter().filter(|s| covered(&s.check)) {
         if skip.reason.code == gate::record::Code::DeferredToTier && !no_fail {
-            problems.push(format!(
+            let list = if record.inputs.tier < Tier::Ready { &mut waiting } else { &mut problems };
+            list.push(format!(
                 "{} was deferred to tier '{}' and has not run",
                 skip.check,
                 skip.reason.tier.map(|t| t.as_str()).unwrap_or("later")
@@ -1745,7 +1749,7 @@ fn verify(cli: &Cli, cfg: &Config, artifacts: &Path, head: &str, name: Option<&s
             }
         }
     }
-    Ok(problems)
+    Ok((problems, waiting))
 }
 
 /// Color only for a person at a terminal; NO_COLOR turns it off.

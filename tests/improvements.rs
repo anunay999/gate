@@ -188,8 +188,10 @@ fn draft_push_tier_cannot_open_required_checks_in_verify() {
         "--head",
         &head,
     ]);
-    assert!(
-        !verify_fail.status.success(),
+    // Closed, but as "waiting for the ready tier" (exit 3), not as a failure.
+    assert_eq!(
+        verify_fail.status.code(),
+        Some(3),
         "gate verify must stay closed on push tier with deferred checks; stdout={}, stderr={}",
         String::from_utf8_lossy(&verify_fail.stdout),
         String::from_utf8_lossy(&verify_fail.stderr)
@@ -216,6 +218,18 @@ fn draft_push_tier_cannot_open_required_checks_in_verify() {
     assert!(
         ledger.has("app:unit", unit_hash),
         "expected passing push check app:unit to be cached in ledger"
+    );
+
+    // A draft whose check failed is a failure (exit 1), not "waiting".
+    let empty = r.dir().join("artifacts-without-results");
+    std::fs::create_dir_all(&empty).unwrap();
+    std::fs::copy(&rec_path, empty.join("decision.json")).unwrap();
+    let verify_missing = r.gate(&["verify", "--artifacts", empty.to_str().unwrap(), "--head", &head]);
+    assert_eq!(
+        verify_missing.status.code(),
+        Some(1),
+        "a draft with a check that did not pass must fail; stderr={}",
+        String::from_utf8_lossy(&verify_missing.stderr)
     );
 }
 
