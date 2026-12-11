@@ -176,6 +176,9 @@ pub struct MapOptions {
     /// Build outputs that are not in git. Importing one depends on the whole
     /// project that owns the path, because its bundle can hold any of it.
     pub generated: Option<globset::GlobSet>,
+    /// Build output (a glob) -> the source patterns it is built from, each
+    /// pattern kept apart so one that matches nothing can fail open.
+    pub generated_sources: Vec<(globset::GlobSet, Vec<globset::GlobSet>)>,
     /// Files with a computed import (a glob) -> the files they may load.
     pub dynamic: Vec<(globset::GlobSet, globset::GlobSet)>,
     /// Files that read other files at run time (a glob) -> the files they may read.
@@ -194,6 +197,14 @@ impl MapOptions {
         };
         Ok(MapOptions {
             generated: Some(crate::config::globset(&cfg.generated)?),
+            generated_sources: cfg
+                .generated_sources
+                .iter()
+                .map(|(k, v)| {
+                    let each = v.iter().map(|g| crate::config::globset(std::slice::from_ref(g))).collect::<Result<Vec<_>>>()?;
+                    Ok((crate::config::globset(std::slice::from_ref(k))?, each))
+                })
+                .collect::<Result<Vec<_>>>()?,
             dynamic: pairs(&check.dynamic_imports)?,
             reads: pairs(&check.reads)?,
             symbol_map: check.symbol_map,
@@ -604,6 +615,9 @@ impl Importer {
                 }
             }
             for p in &candidates {
+                if opts.generated_sources.iter().any(|(out, _)| out.is_match(p.as_str())) {
+                    return Ok(Ok(Some(format!("gen:{p}"))));
+                }
                 if opts.generated.as_ref().is_some_and(|g| g.is_match(p.as_str())) {
                     if let Some(owner) = graph.owner(p) {
                         return Ok(Ok(Some(format!("pkg:{owner}"))));
@@ -748,6 +762,29 @@ impl Importer {
         if !matched_any {
             m.dynamic.push(file.to_string());
         }
+    }
+
+    /// `gen:<output>` -> the files the output is built from. A listed pattern
+    /// that matches nothing (a stale mapping) fails open to the owning project.
+    fn expand_generated(tree: &Tree, graph: &Graph, opts: &MapOptions, file: &str, d: String, m: &mut TestMap) -> Vec<String> {
+        let Some(out) = d.strip_prefix("gen:") else { return vec![d] };
+        let mut files = Vec::new();
+        for (_, sources) in opts.generated_sources.iter().filter(|(who, _)| who.is_match(out)) {
+            for src in sources {
+                let hits: Vec<String> = tree.files.keys().filter(|p| src.is_match(p.as_str())).cloned().collect();
+                if hits.is_empty() {
+                    return match graph.owner(out) {
+                        Some(o) => vec![format!("pkg:{o}")],
+                        None => {
+                            m.unresolved.push(format!("{file} -> {out}"));
+                            Vec::new()
+                        }
+                    };
+                }
+                files.extend(hits);
+            }
+        }
+        files
     }
 
     /// Walk imports from `entrypoints` and return everything they reach.
@@ -920,6 +957,7 @@ impl Importer {
                 Self::declare_reads(tree, opts, &file, parsed.reads, &mut deps, &mut m);
             }
             let mut edges = BTreeSet::new();
+            let deps: BTreeSet<String> = deps.into_iter().flat_map(|d| Self::expand_generated(tree, graph, opts, &file, d, &mut m)).collect();
             for d in deps {
                 if let Some(pkg) = d.strip_prefix("pkg:") {
                     m.packages.insert(pkg.to_string());

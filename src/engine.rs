@@ -674,6 +674,10 @@ impl Engine {
                                     }
                                 }
                                 targets.insert(path.clone());
+                                // Tests that depend on the whole owning project (a build output) reach it too.
+                                if let Some(pkg) = pkg_scope.get(owner) {
+                                    targets.insert(format!("pkg:{pkg}"));
+                                }
                                 if entry_set.is_match(path) {
                                     test_files.push(path.clone());
                                 } else if map.read.contains(path) && !map.files.contains(path) {
