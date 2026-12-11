@@ -105,3 +105,11 @@ fn a_mapping_whose_source_is_gone_fails_open_to_the_whole_project() {
     let picked = s.selected(stale, "apps/shop/src/other.mjs", "export const other = 2;\n");
     assert!(picked.iter().any(|f| f == "run.test.mjs" || f == "<whole suite>"), "{picked:?}");
 }
+
+#[test]
+fn an_empty_mapping_fails_open_to_the_whole_project() {
+    let s = shop();
+    let empty = r#"{ "apps/shop/src/generated/worker.mjs": [] }"#;
+    let picked = s.selected(empty, "apps/shop/src/other.mjs", "export const other = 2;\n");
+    assert!(picked.iter().any(|f| f == "run.test.mjs" || f == "<whole suite>"), "{picked:?}");
+}
