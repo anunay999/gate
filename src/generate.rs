@@ -284,7 +284,9 @@ jobs:
         run: |
           failed=0
           for name in {names}; do
-            if gate verify --artifacts .gate/artifacts --head "$GATE_HEAD" --name "$name"; then state=success; else state=failure; failed=1; fi
+            # Exit 3: a draft with nothing failed; the status waits for the ready tier.
+            rc=0; gate verify --artifacts .gate/artifacts --head "$GATE_HEAD" --name "$name" || rc=$?
+            case $rc in 0) state=success ;; 3) state=pending ;; *) state=failure; failed=1 ;; esac
             if ! err=$(gh api "repos/$GITHUB_REPOSITORY/statuses/$GATE_HEAD" -f state="$state" -f context="$name" \
               -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" 2>&1 >/dev/null); then
               if printf '%s' "$err" | grep -qiE '403|Resource not accessible by integration'; then
