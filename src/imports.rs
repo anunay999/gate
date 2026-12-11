@@ -765,24 +765,31 @@ impl Importer {
     }
 
     /// `gen:<output>` -> the files the output is built from. A listed pattern
-    /// that matches nothing (a stale mapping) fails open to the owning project.
+    /// that matches nothing (or an empty source list) fails open to the owning project.
     fn expand_generated(tree: &Tree, graph: &Graph, opts: &MapOptions, file: &str, d: String, m: &mut TestMap) -> Vec<String> {
         let Some(out) = d.strip_prefix("gen:") else { return vec![d] };
+        let fail_open = |m: &mut TestMap| match graph.owner(out) {
+            Some(o) => vec![format!("pkg:{o}")],
+            None => {
+                m.unresolved.push(format!("{file} -> {out}"));
+                Vec::new()
+            }
+        };
         let mut files = Vec::new();
         for (_, sources) in opts.generated_sources.iter().filter(|(who, _)| who.is_match(out)) {
+            if sources.is_empty() {
+                return fail_open(m);
+            }
             for src in sources {
                 let hits: Vec<String> = tree.files.keys().filter(|p| src.is_match(p.as_str())).cloned().collect();
                 if hits.is_empty() {
-                    return match graph.owner(out) {
-                        Some(o) => vec![format!("pkg:{o}")],
-                        None => {
-                            m.unresolved.push(format!("{file} -> {out}"));
-                            Vec::new()
-                        }
-                    };
+                    return fail_open(m);
                 }
                 files.extend(hits);
             }
+        }
+        if files.is_empty() {
+            return fail_open(m);
         }
         files
     }
