@@ -2,16 +2,19 @@
 //! evidence and the smallest fix. Written for an agent to act on: every
 //! finding names a file, a test or a config field.
 
-use crate::config::{Config, Kind, Tier};
+use crate::config::{Check, Config, Kind, Tier};
+use crate::git::{Repo, Tree};
+use crate::imports::{Importer, MapOptions, SharedParseCache, TestMap};
 use crate::learn;
 use crate::record::Hist;
 use crate::replay::Report;
 use crate::shard::Timings;
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
+use std::sync::Arc;
 
 /// A test file this slow, taking this share of its suite, limits how evenly shards can be packed.
 const SLOW_FILE_MS: u64 = 10_000;
@@ -35,6 +38,54 @@ pub enum FindingKind {
     Imprecise,
     /// A check that should exist, or one placed at the wrong stage.
     Structure,
+}
+
+/// Finding category filter for `gate diagnose --fail-on`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailOn {
+    Broken,
+    Flaky,
+    Slow,
+    Imprecise,
+    Structure,
+    Any,
+}
+
+impl FailOn {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "broken" => Ok(FailOn::Broken),
+            "flaky" => Ok(FailOn::Flaky),
+            "slow" => Ok(FailOn::Slow),
+            "imprecise" => Ok(FailOn::Imprecise),
+            "structure" => Ok(FailOn::Structure),
+            "any" => Ok(FailOn::Any),
+            _ => bail!("unknown --fail-on value '{s}' (expected broken, flaky, slow, imprecise, structure, or any)"),
+        }
+    }
+
+    pub fn matches(self, kind: FindingKind) -> bool {
+        match self {
+            FailOn::Any => true,
+            FailOn::Broken => kind == FindingKind::Broken,
+            FailOn::Flaky => kind == FindingKind::Flaky,
+            FailOn::Slow => kind == FindingKind::Slow,
+            FailOn::Imprecise => kind == FindingKind::Imprecise,
+            FailOn::Structure => kind == FindingKind::Structure,
+        }
+    }
+
+    pub fn should_fail(findings: &[Finding], fail_on: &[FailOn]) -> bool {
+        should_fail(findings, fail_on)
+    }
+}
+
+/// Return true if any finding matches at least one requested `--fail-on` filter.
+pub fn should_fail(findings: &[Finding], fail_on: &[FailOn]) -> bool {
+    if fail_on.is_empty() {
+        return false;
+    }
+    findings.iter().any(|f| fail_on.iter().any(|fo| fo.matches(f.kind)))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -164,43 +215,141 @@ pub struct UndeclaredRead {
     pub suggest: Vec<String>,
 }
 
+#[allow(clippy::too_many_arguments)]
+fn collect_undeclared_reads(
+    repo: &Repo,
+    tree: &Tree,
+    graph: &crate::graph::Graph,
+    id: &str,
+    check: &Check,
+    tests: &[String],
+    implicit: &[String],
+    map: &TestMap,
+    out: &mut Vec<UndeclaredRead>,
+) -> Result<()> {
+    for file in &map.undeclared_reads {
+        let one = [file.clone()].into();
+        let every = !map.entrypoints_reaching(implicit, &one).is_empty();
+        out.push(UndeclaredRead {
+            check: id.to_string(),
+            project: check.project.clone(),
+            file: file.clone(),
+            via_setup: every,
+            tests: if every { tests.len() } else { map.entrypoints_reaching(tests, &one).len() },
+            suggest: crate::imports::suggest_reads(repo, tree, graph, file)?,
+        });
+    }
+    Ok(())
+}
+
+fn barrel_findings_from_map(id: &str, check: &Check, tests: &[String], map: &TestMap) -> Vec<Finding> {
+    if tests.len() < 4 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (barrel, reached) in map.barrel_hotspots(tests) {
+        let pct = (reached as f64 / tests.len() as f64 * 100.0).round() as usize;
+        let fix = if check.symbol_map {
+            "Import directly from leaf modules instead of this barrel file, or avoid `export *` / namespace imports that bypass symbol pruning".to_string()
+        } else {
+            format!("Enable `\"symbolMap\": true` on check \"{id}\" in ci.config.json to prune unused re-exports, or import directly from leaf modules")
+        };
+        out.push(Finding {
+            kind: FindingKind::Imprecise,
+            check: Some(id.to_string()),
+            file: Some(barrel),
+            test: None,
+            what: format!("High-fan-out barrel file is reached by {reached} of {} test files ({pct}%), widening mapped selection", tests.len()),
+            evidence: vec![format!("{reached}/{} test files transitively import this pure re-export barrel", tests.len())],
+            fix,
+            needs_review: !check.symbol_map,
+            probability: None,
+        });
+    }
+    out
+}
+
+fn generated_fallback_findings_from_map(
+    graph: &crate::graph::Graph,
+    id: &str,
+    check: &Check,
+    map: &TestMap,
+) -> Vec<Finding> {
+    let mut by_output: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for (importer_file, output_path) in &map.generated_fallbacks {
+        by_output
+            .entry(output_path.as_str())
+            .or_default()
+            .insert(importer_file.as_str());
+    }
+    let mut out = Vec::new();
+    for (output_path, importers) in by_output {
+        let owner = graph.owner(output_path).unwrap_or(check.project.as_str());
+        let shown: Vec<&str> = importers.iter().take(5).copied().collect();
+        let more = importers.len().saturating_sub(shown.len());
+        let imported_by = if more > 0 {
+            format!("imported by {} (+{more} more)", shown.join(", "))
+        } else {
+            format!("imported by {}", shown.join(", "))
+        };
+        out.push(Finding {
+            kind: FindingKind::Imprecise,
+            check: Some(id.to_string()),
+            file: Some(output_path.to_string()),
+            test: None,
+            what: format!("Generated output \"{output_path}\" has no `generatedSources` mapping, failing open to whole project \"{owner}\""),
+            evidence: vec![
+                imported_by,
+                format!("matches `generated` without `generatedSources`, widening mapped selection to pkg:{owner}"),
+            ],
+            fix: format!("Add \"{output_path}\" to `generatedSources` in ci.config.json mapping it to the committed source globs that build it"),
+            needs_review: true,
+            probability: None,
+        });
+    }
+    out
+}
+
 /// Every undeclared reader of every mapped check at `rev`.
-pub fn undeclared_reads(repo: &crate::git::Repo, cfg: &Config, rev: &str) -> Result<Vec<UndeclaredRead>> {
+pub fn undeclared_reads(repo: &Repo, cfg: &Config, rev: &str) -> Result<Vec<UndeclaredRead>> {
     let tree = repo.tree(rev)?;
     let graph = crate::graph::Graph::build(repo, &tree, cfg)?;
-    let mut importer = crate::imports::Importer::new();
+    let mut importer = Importer::new();
+    let implicit_set = crate::config::globset(&crate::engine::IMPLICIT_ENTRYPOINTS.map(String::from))?;
     let mut out = Vec::new();
     for (id, c) in cfg.checks.iter().filter(|(_, c)| c.kind == Kind::Mapped) {
         let entry = crate::config::globset(&c.entrypoints)?;
         let tests: Vec<String> = tree.files.keys().filter(|p| entry.is_match(p.as_str())).cloned().collect();
         // Setup files the runner loads into every test, as the engine maps them.
-        let root = format!("{}/", graph.projects.get(&c.project).map(|p| p.root.as_str()).unwrap_or("\u{0}"));
-        let implicit_set = crate::config::globset(&crate::engine::IMPLICIT_ENTRYPOINTS.map(String::from))?;
-        let implicit: Vec<String> = tree.files.keys().filter(|p| p.starts_with(&root) && crate::imports::is_code(p) && implicit_set.is_match(p.as_str()) && !entry.is_match(p.as_str())).cloned().collect();
+        let root_prefix = graph
+            .projects
+            .get(&c.project)
+            .map(|p| if p.root.is_empty() { String::new() } else { format!("{}/", p.root) })
+            .unwrap_or_else(|| "\u{0}".into());
+        let implicit: Vec<String> = tree
+            .files
+            .keys()
+            .filter(|p| {
+                (root_prefix.is_empty() || p.starts_with(&root_prefix))
+                    && crate::imports::is_code(p)
+                    && implicit_set.is_match(p.as_str())
+                    && !entry.is_match(p.as_str())
+            })
+            .cloned()
+            .collect();
         let all: Vec<String> = tests.iter().chain(&implicit).cloned().collect();
-        let map = importer.map(repo, &tree, &graph, &crate::imports::MapOptions::for_check(cfg, c)?, &all)?;
-        for file in &map.undeclared_reads {
-            let one = [file.clone()].into();
-            let every = !map.entrypoints_reaching(&implicit, &one).is_empty();
-            out.push(UndeclaredRead {
-                check: id.clone(),
-                project: c.project.clone(),
-                file: file.clone(),
-                via_setup: every,
-                tests: if every { tests.len() } else { map.entrypoints_reaching(&tests, &one).len() },
-                suggest: crate::imports::suggest_reads(repo, &tree, &graph, file)?,
-            });
-        }
+        let map = importer.map(repo, &tree, &graph, &MapOptions::for_check(cfg, c)?, &all)?;
+        collect_undeclared_reads(repo, &tree, &graph, id, c, &tests, &implicit, &map, &mut out)?;
     }
     Ok(out)
 }
 
 /// Imprecise findings for pure re-export barrel files reached by >=80% of a
 /// mapped suite's entrypoints, which widen import-map test selection.
-pub fn barrel_findings(repo: &crate::git::Repo, cfg: &Config, rev: &str) -> Result<Vec<Finding>> {
+pub fn barrel_findings(repo: &Repo, cfg: &Config, rev: &str) -> Result<Vec<Finding>> {
     let tree = repo.tree(rev)?;
     let graph = crate::graph::Graph::build(repo, &tree, cfg)?;
-    let mut importer = crate::imports::Importer::new();
+    let mut importer = Importer::new();
     let mut out = Vec::new();
     for (id, c) in cfg.checks.iter().filter(|(_, c)| c.kind == Kind::Mapped) {
         let entry = crate::config::globset(&c.entrypoints)?;
@@ -208,27 +357,352 @@ pub fn barrel_findings(repo: &crate::git::Repo, cfg: &Config, rev: &str) -> Resu
         if tests.len() < 4 {
             continue;
         }
-        let map = importer.map(repo, &tree, &graph, &crate::imports::MapOptions::for_check(cfg, c)?, &tests)?;
-        for (barrel, reached) in map.barrel_hotspots(&tests) {
-            let pct = (reached as f64 / tests.len() as f64 * 100.0).round() as usize;
-            let fix = if c.symbol_map {
-                "Import directly from leaf modules instead of this barrel file, or avoid `export *` / namespace imports that bypass symbol pruning".to_string()
-            } else {
-                format!("Enable `\"symbolMap\": true` on check \"{id}\" in ci.config.json to prune unused re-exports, or import directly from leaf modules")
-            };
+        let map = importer.map(repo, &tree, &graph, &MapOptions::for_check(cfg, c)?, &tests)?;
+        out.extend(barrel_findings_from_map(id, c, &tests, &map));
+    }
+    Ok(out)
+}
+
+fn check_dead_glob(
+    out: &mut Vec<Finding>,
+    tree: &Tree,
+    pattern: &str,
+    check: Option<&str>,
+    location: &str,
+    evidence: Vec<String>,
+    fix: String,
+) {
+    match crate::config::globset(&[pattern.to_string()]) {
+        Ok(gs) => {
+            if !tree.files.keys().any(|p| gs.is_match(p.as_str())) {
+                out.push(Finding {
+                    kind: FindingKind::Structure,
+                    check: check.map(str::to_string),
+                    file: Some(pattern.to_string()),
+                    test: None,
+                    what: format!("Dead glob in {location}: \"{pattern}\" matches 0 files at HEAD"),
+                    evidence,
+                    fix,
+                    needs_review: true,
+                    probability: None,
+                });
+            }
+        }
+        Err(err) => {
+            let mut ev = evidence;
+            ev.push(format!("glob compile error: {err:#}"));
             out.push(Finding {
-                kind: FindingKind::Imprecise,
-                check: Some(id.clone()),
-                file: Some(barrel),
+                kind: FindingKind::Structure,
+                check: check.map(str::to_string),
+                file: Some(pattern.to_string()),
                 test: None,
-                what: format!("High-fan-out barrel file is reached by {reached} of {} test files ({pct}%), widening mapped selection", tests.len()),
-                evidence: vec![format!("{reached}/{} test files transitively import this pure re-export barrel", tests.len())],
+                what: format!("Invalid glob in {location}: \"{pattern}\""),
+                evidence: ev,
                 fix,
-                needs_review: !c.symbol_map,
+                needs_review: true,
                 probability: None,
             });
         }
     }
+}
+
+/// Structure findings for config globs that match 0 files in `tree` (at `HEAD`).
+/// Skips inert `run: ["none"]` rules and uncommitted `generatedSources` output
+/// keys so fresh `gate init` configs produce 0 false positives.
+pub fn dead_glob_findings(tree: &Tree, cfg: &Config) -> Vec<Finding> {
+    let mut out = Vec::new();
+
+    // Non-inert path rules (`run: ["none"]` rules are defensive and skipped).
+    for (i, r) in cfg.rules.iter().enumerate() {
+        if r.run.iter().all(|x| x == "none") {
+            continue;
+        }
+        let ev = if r.why.is_empty() {
+            vec![format!("rule selects [{}]", r.run.join(", "))]
+        } else {
+            vec![format!("rule selects [{}] ({})", r.run.join(", "), r.why)]
+        };
+        for pat in &r.paths {
+            check_dead_glob(
+                &mut out,
+                tree,
+                pat,
+                None,
+                &format!("rules[{i}].paths"),
+                ev.clone(),
+                format!("Update or remove \"{pat}\" in `rules[{i}].paths` in ci.config.json"),
+            );
+        }
+    }
+
+    // `generatedSources` value globs only (never the uncommitted output key).
+    for (output, sources) in &cfg.generated_sources {
+        if sources.is_empty() {
+            out.push(Finding {
+                kind: FindingKind::Structure,
+                check: None,
+                file: Some(output.clone()),
+                test: None,
+                what: format!("Empty source list in generatedSources[\"{output}\"] fails open to the whole project"),
+                evidence: vec!["an empty source list causes expand_generated to fail open to the whole owning project".into()],
+                fix: format!("List the committed source globs that build \"{output}\" in `generatedSources[\"{output}\"]`, or remove the entry from ci.config.json"),
+                needs_review: true,
+                probability: None,
+            });
+            continue;
+        }
+        for pat in sources {
+            check_dead_glob(
+                &mut out,
+                tree,
+                pat,
+                None,
+                &format!("generatedSources[\"{output}\"]"),
+                vec!["a 0-match source glob causes expand_generated to fail open to the whole owning project".into()],
+                format!("Update or remove \"{pat}\" in `generatedSources[\"{output}\"]` in ci.config.json"),
+            );
+        }
+    }
+
+    // Database schema/migration globs.
+    for (db, globs) in &cfg.databases {
+        for pat in globs {
+            check_dead_glob(
+                &mut out,
+                tree,
+                pat,
+                None,
+                &format!("databases[\"{db}\"]"),
+                vec![format!("changes to moved schema files will not invalidate checks depending on database \"{db}\"")],
+                format!("Update or remove \"{pat}\" in `databases[\"{db}\"]` in ci.config.json"),
+            );
+        }
+    }
+
+    // Explicit toolchain/environment file globs.
+    for pat in &cfg.env_files {
+        check_dead_glob(
+            &mut out,
+            tree,
+            pat,
+            None,
+            "envFiles",
+            vec!["no committed file matches this envFiles pattern, so it contributes nothing to the toolchain fingerprint".into()],
+            format!("Update or remove \"{pat}\" in `envFiles` in ci.config.json"),
+        );
+    }
+
+    // Per-check globs.
+    for (id, c) in &cfg.checks {
+        if c.kind == Kind::Mapped {
+            for pat in &c.entrypoints {
+                check_dead_glob(
+                    &mut out,
+                    tree,
+                    pat,
+                    Some(id),
+                    &format!("checks.{id}.entrypoints"),
+                    vec!["a mapped check with a dead entrypoint glob may silently stop mapping moved tests".into()],
+                    format!("Update or remove \"{pat}\" in `checks.{id}.entrypoints` in ci.config.json"),
+                );
+            }
+        }
+        for pat in &c.inputs {
+            check_dead_glob(
+                &mut out,
+                tree,
+                pat,
+                Some(id),
+                &format!("checks.{id}.inputs"),
+                vec![],
+                format!("Update or remove \"{pat}\" in `checks.{id}.inputs` in ci.config.json"),
+            );
+        }
+        for pat in &c.unaffected_by {
+            check_dead_glob(
+                &mut out,
+                tree,
+                pat,
+                Some(id),
+                &format!("checks.{id}.unaffectedBy"),
+                vec![],
+                format!("Update or remove \"{pat}\" in `checks.{id}.unaffectedBy` in ci.config.json"),
+            );
+        }
+        for (reader_pat, targets) in &c.reads {
+            check_dead_glob(
+                &mut out,
+                tree,
+                reader_pat,
+                Some(id),
+                &format!("checks.{id}.reads"),
+                vec![],
+                format!("Update or remove \"{reader_pat}\" in `checks.{id}.reads` in ci.config.json"),
+            );
+            // `[]` explicitly declares the reader reads nothing inside the repo and is valid.
+            if !targets.is_empty() {
+                for pat in targets {
+                    check_dead_glob(
+                        &mut out,
+                        tree,
+                        pat,
+                        Some(id),
+                        &format!("checks.{id}.reads[\"{reader_pat}\"]"),
+                        vec![],
+                        format!("Update or remove \"{pat}\" in `checks.{id}.reads[\"{reader_pat}\"]` in ci.config.json"),
+                    );
+                }
+            }
+        }
+        for (caller_pat, targets) in &c.dynamic_imports {
+            check_dead_glob(
+                &mut out,
+                tree,
+                caller_pat,
+                Some(id),
+                &format!("checks.{id}.dynamicImports"),
+                vec![],
+                format!("Update or remove \"{caller_pat}\" in `checks.{id}.dynamicImports` in ci.config.json"),
+            );
+            if !targets.is_empty() {
+                for pat in targets {
+                    check_dead_glob(
+                        &mut out,
+                        tree,
+                        pat,
+                        Some(id),
+                        &format!("checks.{id}.dynamicImports[\"{caller_pat}\"]"),
+                        vec![],
+                        format!("Update or remove \"{pat}\" in `checks.{id}.dynamicImports[\"{caller_pat}\"]` in ci.config.json"),
+                    );
+                }
+            }
+        }
+    }
+
+    out
+}
+
+/// Imprecise findings for over-broad `globalInvalidators` patterns and
+/// `run: ["all"]` rules that match an excessive share of `tree.files`.
+/// `project_count` is the number of discovered projects (`graph.projects.len()`):
+/// over-broad `run: ["all"]` rules are only flagged on multi-project repos (`project_count > 1`).
+pub fn hotspot_findings(tree: &Tree, cfg: &Config, project_count: usize) -> Vec<Finding> {
+    let mut out = Vec::new();
+    let total = tree.files.len();
+    if total < 20 {
+        return out;
+    }
+
+    // Over-broad `globalInvalidators`: >= 5 files AND >= 10% of tree.files.
+    for pat in &cfg.global_invalidators {
+        let Ok(gs) = crate::config::globset(std::slice::from_ref(pat)) else {
+            continue;
+        };
+        let matched = tree.files.keys().filter(|p| gs.is_match(p.as_str())).count();
+        if matched >= 5 && matched * 10 >= total {
+            let pct = (matched as f64 / total as f64 * 100.0).round() as usize;
+            out.push(Finding {
+                kind: FindingKind::Imprecise,
+                check: None,
+                file: Some(pat.clone()),
+                test: None,
+                what: format!("Over-broad globalInvalidators pattern \"{pat}\" matches {matched} of {total} files ({pct}%), invalidating every check"),
+                evidence: vec![format!("{matched}/{total} files at HEAD match \"{pat}\" (any edit forces all checks to run)")],
+                fix: format!("Narrow \"{pat}\" in `globalInvalidators` in ci.config.json to specific root config or lockfile paths"),
+                needs_review: true,
+                probability: None,
+            });
+        }
+    }
+
+    // Over-broad `run: ["all"]` rules: >= 50% of tree.files on multi-project repos with >= 3 checks.
+    if cfg.checks.len() >= 3 && project_count > 1 {
+        for (i, r) in cfg.rules.iter().enumerate() {
+            if !r.run.iter().any(|x| x == "all") {
+                continue;
+            }
+            let Ok(gs) = crate::config::globset(&r.paths) else {
+                continue;
+            };
+            let matched = tree.files.keys().filter(|p| gs.is_match(p.as_str())).count();
+            if matched * 2 >= total {
+                let pct = (matched as f64 / total as f64 * 100.0).round() as usize;
+                let mut evidence = vec![format!("paths: [{}]", r.paths.join(", "))];
+                if !r.why.is_empty() {
+                    evidence.push(format!("why: {}", r.why));
+                }
+                out.push(Finding {
+                    kind: FindingKind::Imprecise,
+                    check: None,
+                    file: r.paths.first().cloned(),
+                    test: None,
+                    what: format!("Over-broad `run: [\"all\"]` rule rules[{i}] matches {matched} of {total} files ({pct}%), forcing all checks to run"),
+                    evidence,
+                    fix: format!("Narrow `rules[{i}].paths` or target specific check IDs instead of `\"all\"` in ci.config.json"),
+                    needs_review: true,
+                    probability: None,
+                });
+            }
+        }
+    }
+
+    out
+}
+
+/// Single-pass static repository diagnostics at `rev`: loads `Tree` and `Graph`
+/// once and runs `Importer::map` once per `Kind::Mapped` check (reusing `shared`
+/// when provided) to return undeclared reads, barrel hotspots, generated-output
+/// fail-open hotspots, dead globs, and over-broad invalidator/rule hotspots.
+pub fn repo_findings(
+    repo: &Repo,
+    cfg: &Config,
+    rev: &str,
+    shared: Option<Arc<SharedParseCache>>,
+) -> Result<Vec<Finding>> {
+    let tree = repo.tree(rev)?;
+    let graph = crate::graph::Graph::build(repo, &tree, cfg)?;
+    let mut importer = match shared {
+        Some(cache) => Importer::with_shared(cache),
+        None => Importer::new(),
+    };
+    let implicit_set = crate::config::globset(&crate::engine::IMPLICIT_ENTRYPOINTS.map(String::from))?;
+    let mut undeclared = Vec::new();
+    let mut out = Vec::new();
+
+    for (id, c) in cfg.checks.iter().filter(|(_, c)| c.kind == Kind::Mapped) {
+        let entry = crate::config::globset(&c.entrypoints)?;
+        let tests: Vec<String> = tree.files.keys().filter(|p| entry.is_match(p.as_str())).cloned().collect();
+        let root_prefix = graph
+            .projects
+            .get(&c.project)
+            .map(|p| if p.root.is_empty() { String::new() } else { format!("{}/", p.root) })
+            .unwrap_or_else(|| "\u{0}".into());
+        let implicit: Vec<String> = tree
+            .files
+            .keys()
+            .filter(|p| {
+                (root_prefix.is_empty() || p.starts_with(&root_prefix))
+                    && crate::imports::is_code(p)
+                    && implicit_set.is_match(p.as_str())
+                    && !entry.is_match(p.as_str())
+            })
+            .cloned()
+            .collect();
+        let all: Vec<String> = tests.iter().chain(&implicit).cloned().collect();
+        if all.is_empty() {
+            continue;
+        }
+        let map = importer.map(repo, &tree, &graph, &MapOptions::for_check(cfg, c)?, &all)?;
+        collect_undeclared_reads(repo, &tree, &graph, id, c, &tests, &implicit, &map, &mut undeclared)?;
+        out.extend(barrel_findings_from_map(id, c, &tests, &map));
+        out.extend(generated_fallback_findings_from_map(&graph, id, c, &map));
+    }
+
+    out.extend(undeclared_findings(&undeclared));
+    out.extend(dead_glob_findings(&tree, cfg));
+    out.extend(hotspot_findings(&tree, cfg, graph.projects.len()));
+    out.sort_by_key(|f| f.kind);
     Ok(out)
 }
 
@@ -1010,5 +1484,273 @@ mod tests {
         assert_eq!(findings[0].file.as_deref(), Some("src/index.ts"));
         assert!(findings[0].what.contains("4 of 4"), "{findings:#?}");
         assert!(findings[0].fix.contains("symbolMap"), "{findings:#?}");
+    }
+
+    fn tree_with(paths: &[&str]) -> Tree {
+        Tree {
+            oid: "test-tree".into(),
+            files: paths.iter().map(|p| ((*p).to_string(), "oid".to_string())).collect(),
+            overlays: BTreeMap::new(),
+        }
+    }
+
+    fn dummy_finding(kind: FindingKind) -> Finding {
+        Finding {
+            kind,
+            check: None,
+            file: None,
+            test: None,
+            what: "test".into(),
+            evidence: vec![],
+            fix: "fix".into(),
+            needs_review: false,
+            probability: None,
+        }
+    }
+
+    #[test]
+    fn fail_on_parse_matches_and_should_fail() {
+        assert_eq!(FailOn::parse("broken").unwrap(), FailOn::Broken);
+        assert_eq!(FailOn::parse("FLAKY").unwrap(), FailOn::Flaky);
+        assert_eq!(FailOn::parse("Slow").unwrap(), FailOn::Slow);
+        assert_eq!(FailOn::parse("imprecise").unwrap(), FailOn::Imprecise);
+        assert_eq!(FailOn::parse("Structure").unwrap(), FailOn::Structure);
+        assert_eq!(FailOn::parse("  any ").unwrap(), FailOn::Any);
+        assert!(FailOn::parse("warn").is_err());
+        assert!(FailOn::parse("").is_err());
+
+        assert!(FailOn::Structure.matches(FindingKind::Structure));
+        assert!(!FailOn::Structure.matches(FindingKind::Imprecise));
+        assert!(FailOn::Any.matches(FindingKind::Broken));
+        assert!(FailOn::Any.matches(FindingKind::Structure));
+
+        let imprecise_only = vec![dummy_finding(FindingKind::Imprecise), dummy_finding(FindingKind::Slow)];
+        let with_structure = vec![dummy_finding(FindingKind::Imprecise), dummy_finding(FindingKind::Structure)];
+
+        assert!(!should_fail(&with_structure, &[]));
+        assert!(!should_fail(&[], &[FailOn::Any]));
+        assert!(!should_fail(&imprecise_only, &[FailOn::Structure]));
+        assert!(should_fail(&with_structure, &[FailOn::Structure]));
+        assert!(FailOn::should_fail(&imprecise_only, &[FailOn::Any]));
+        assert!(FailOn::should_fail(&with_structure, &[FailOn::Broken, FailOn::Structure]));
+    }
+
+    #[test]
+    fn dead_glob_findings_catches_dead_globs_and_skips_inert_rules() {
+        let tree = tree_with(&[
+            "package.json",
+            "src/app.ts",
+            "src/reader.ts",
+            "src/loader.ts",
+            "src/tests/a.test.ts",
+            "db/schema.sql",
+            "docker/base.Dockerfile",
+        ]);
+        let cfg = Config::parse(r#"{
+            "schema": 1,
+            "envFiles": ["docker/*.Dockerfile", ".env.missing"],
+            "databases": {
+                "main": ["db/*.sql", "migrations/*.sql"]
+            },
+            "generatedSources": {
+                "dist/schema.ts": ["db/schema.sql", "missing/gen/**"],
+                "dist/empty.ts": []
+            },
+            "rules": [
+                { "paths": ["*.md", "docs/**", ".changeset/**", ".vscode/**"], "run": ["none"], "why": "starter inert rule" },
+                { "paths": ["src/**", "legacy/**"], "run": ["app:test"], "why": "active rule" }
+            ],
+            "checks": {
+                "app:test": {
+                    "project": "app",
+                    "kind": "mapped",
+                    "command": "true",
+                    "entrypoints": ["src/tests/*.test.ts", "src/tests/*.spec.ts"],
+                    "inputs": ["db/schema.sql", "fixtures/**"],
+                    "unaffectedBy": ["src/app.ts", "notes/*.txt"],
+                    "reads": {
+                        "src/reader.ts": [],
+                        "src/missing_reader.ts": ["missing/data.json"]
+                    },
+                    "dynamicImports": {
+                        "src/loader.ts": ["src/app.ts", "plugins/**"],
+                        "src/ghost_loader.ts": []
+                    }
+                }
+            }
+        }"#).unwrap();
+
+        let findings = dead_glob_findings(&tree, &cfg);
+        assert!(findings.iter().all(|f| f.kind == FindingKind::Structure && f.needs_review), "{findings:#?}");
+
+        let files: BTreeSet<&str> = findings.iter().filter_map(|f| f.file.as_deref()).collect();
+        let expected: BTreeSet<&str> = [
+            "legacy/**",
+            "missing/gen/**",
+            "dist/empty.ts",
+            "migrations/*.sql",
+            ".env.missing",
+            "src/tests/*.spec.ts",
+            "fixtures/**",
+            "notes/*.txt",
+            "src/missing_reader.ts",
+            "missing/data.json",
+            "plugins/**",
+            "src/ghost_loader.ts",
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(files, expected, "{findings:#?}");
+
+        // Inert rule globs, uncommitted generatedSources output key, and `reads: []` must never trigger.
+        assert!(!files.contains("docs/**"));
+        assert!(!files.contains(".changeset/**"));
+        assert!(!files.contains("dist/schema.ts"));
+        assert!(!files.contains("src/reader.ts"));
+
+        // Evidence on dead generatedSources value explicitly mentions expand_generated fail-open.
+        let gen_dead = findings.iter().find(|f| f.file.as_deref() == Some("missing/gen/**")).unwrap();
+        assert!(gen_dead.evidence.iter().any(|e| e.contains("expand_generated")), "{gen_dead:#?}");
+        let gen_empty = findings.iter().find(|f| f.file.as_deref() == Some("dist/empty.ts")).unwrap();
+        assert!(gen_empty.evidence.iter().any(|e| e.contains("expand_generated")), "{gen_empty:#?}");
+    }
+
+    #[test]
+    fn dead_glob_findings_has_zero_false_positives_on_starter_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let run_git = |args: &[&str]| {
+            let st = std::process::Command::new("git").args(args).current_dir(dir).status().unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        run_git(&["init", "-q", "-b", "main"]);
+        run_git(&["config", "user.email", "t@example.com"]);
+        run_git(&["config", "user.name", "Test"]);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n").unwrap();
+        std::fs::write(dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-q", "-m", "init"]);
+
+        let repo = Repo::open(dir).unwrap();
+        let text = crate::init::starter(&repo).unwrap();
+        let cfg = Config::parse(&text).unwrap();
+        let tree = repo.tree("HEAD").unwrap();
+        let dead = dead_glob_findings(&tree, &cfg);
+        assert!(dead.is_empty(), "expected 0 dead-glob false positives on starter config, got: {dead:#?}");
+    }
+
+    #[test]
+    fn hotspot_findings_respects_file_check_and_project_thresholds() {
+        // Below 20 files -> 0 findings even for wide patterns.
+        let small_paths: Vec<String> = (0..10).map(|i| format!("pkg/f{i}.json")).collect();
+        let small_refs: Vec<&str> = small_paths.iter().map(String::as_str).collect();
+        let small_tree = tree_with(&small_refs);
+        let cfg_wide = Config::parse(r#"{
+            "schema": 1,
+            "globalInvalidators": ["**/*.json", "package.json"],
+            "rules": [{ "paths": ["src/**"], "run": ["all"], "why": "wide" }],
+            "checks": {
+                "a:test": { "project": "a", "command": "true" },
+                "b:test": { "project": "b", "command": "true" },
+                "c:test": { "project": "c", "command": "true" }
+            }
+        }"#).unwrap();
+        assert!(hotspot_findings(&small_tree, &cfg_wide, 2).is_empty());
+
+        // 25 files: 6 JSON + 19 TS under src/.
+        let mut paths: Vec<String> = vec!["package.json".into()];
+        for i in 1..6 {
+            paths.push(format!("config/c{i}.json"));
+        }
+        for i in 0..19 {
+            paths.push(format!("src/f{i}.ts"));
+        }
+        let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+        let tree = tree_with(&refs);
+
+        // Single-project repo: flags `**/*.json` (6/25 = 24% >= 10% and >= 5), skips `run: ["all"]`.
+        let single_proj = hotspot_findings(&tree, &cfg_wide, 1);
+        assert_eq!(single_proj.len(), 1, "{single_proj:#?}");
+        assert_eq!(single_proj[0].kind, FindingKind::Imprecise);
+        assert_eq!(single_proj[0].file.as_deref(), Some("**/*.json"));
+
+        // Multi-project repo with >= 3 checks: flags both `**/*.json` and `rules[0]` (`src/**`, 19/25 = 76% >= 50%).
+        let multi_proj = hotspot_findings(&tree, &cfg_wide, 2);
+        assert_eq!(multi_proj.len(), 2, "{multi_proj:#?}");
+        assert!(multi_proj.iter().all(|f| f.kind == FindingKind::Imprecise));
+        assert!(multi_proj.iter().any(|f| f.file.as_deref() == Some("**/*.json")));
+        assert!(multi_proj.iter().any(|f| f.what.contains("rules[0]")));
+
+        // Fewer than 3 checks: `run: ["all"]` is NOT flagged even when project_count > 1.
+        let cfg_two_checks = Config::parse(r#"{
+            "schema": 1,
+            "rules": [{ "paths": ["src/**"], "run": ["all"], "why": "wide" }],
+            "checks": {
+                "a:test": { "project": "a", "command": "true" },
+                "b:test": { "project": "b", "command": "true" }
+            }
+        }"#).unwrap();
+        assert!(hotspot_findings(&tree, &cfg_two_checks, 2).is_empty());
+    }
+
+    #[test]
+    fn repo_findings_single_pass_reports_generated_fallbacks_barrels_and_dead_globs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let run_git = |args: &[&str]| {
+            let st = std::process::Command::new("git").args(args).current_dir(dir).status().unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        run_git(&["init", "-q", "-b", "main"]);
+        run_git(&["config", "user.email", "t@example.com"]);
+        run_git(&["config", "user.name", "Test"]);
+        std::fs::create_dir_all(dir.join("src/tests")).unwrap();
+        std::fs::write(dir.join("package.json"), r#"{"name":"app"}"#).unwrap();
+        std::fs::write(dir.join("src/a.ts"), "export const a = 1;\n").unwrap();
+        std::fs::write(dir.join("src/b.ts"), "export const b = 2;\n").unwrap();
+        std::fs::write(dir.join("src/index.ts"), "export { a } from './a';\nexport { b } from './b';\n").unwrap();
+        for i in 1..=4 {
+            let body = if i <= 2 {
+                "import { a } from '../index';\nimport { client } from '../gen/client';\nexport const x = [a, client];\n"
+            } else {
+                "import { a } from '../index';\nexport const x = a;\n"
+            };
+            std::fs::write(dir.join(format!("src/tests/t{i}.test.ts")), body).unwrap();
+        }
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-q", "-m", "init"]);
+
+        let cfg = Config::parse(r#"{
+            "schema": 1,
+            "generated": ["src/gen/**"],
+            "checks": {
+                "app:test": {
+                    "project": "app",
+                    "kind": "mapped",
+                    "command": "true",
+                    "entrypoints": ["src/tests/*.test.ts"],
+                    "inputs": ["missing/fixture.json"]
+                }
+            }
+        }"#).unwrap();
+        let repo = Repo::open(dir).unwrap();
+        let shared = SharedParseCache::new();
+        let findings = repo_findings(&repo, &cfg, "HEAD", Some(Arc::clone(&shared))).unwrap();
+
+        assert!(shared.stats().2 > 0, "expected shared parse cache to be populated");
+        // 1 barrel hotspot + 1 deduplicated generated fallback + 1 dead input glob.
+        let barrels: Vec<_> = findings.iter().filter(|f| f.file.as_deref() == Some("src/index.ts")).collect();
+        assert_eq!(barrels.len(), 1, "{findings:#?}");
+        assert_eq!(barrels[0].kind, FindingKind::Imprecise);
+
+        let gen_hotspots: Vec<_> = findings.iter().filter(|f| f.file.as_deref() == Some("src/gen/client")).collect();
+        assert_eq!(gen_hotspots.len(), 1, "expected deduplicated generated fallback per (check, output): {findings:#?}");
+        assert_eq!(gen_hotspots[0].kind, FindingKind::Imprecise);
+        assert!(gen_hotspots[0].fix.contains("generatedSources"), "{gen_hotspots:#?}");
+        assert!(gen_hotspots[0].evidence[0].contains("t1.test.ts") && gen_hotspots[0].evidence[0].contains("t2.test.ts"), "{gen_hotspots:#?}");
+
+        let dead_inputs: Vec<_> = findings.iter().filter(|f| f.kind == FindingKind::Structure && f.file.as_deref() == Some("missing/fixture.json")).collect();
+        assert_eq!(dead_inputs.len(), 1, "{findings:#?}");
     }
 }

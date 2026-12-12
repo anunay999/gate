@@ -599,11 +599,15 @@ pub fn starter(repo: &Repo) -> Result<String> {
         "Cargo.toml",
         "Cargo.lock",
         "rust-toolchain.toml",
+        "rust-toolchain",
         "go.mod",
         "go.sum",
         "go.work",
         ".tool-versions",
         ".nvmrc",
+        ".node-version",
+        "mise.toml",
+        ".mise.toml",
     ]
     .into_iter()
     .filter(|f| has(f))
@@ -737,5 +741,25 @@ mod tests {
         assert_eq!(cfg2.checks["app:ruff"].command, "poetry run ruff check .");
         assert_eq!(cfg2.checks["app:pytest"].command, "poetry run pytest");
         assert!(cfg2.global_invalidators.contains(&"poetry.lock".to_string()));
+    }
+
+    #[test]
+    fn starter_includes_toolchain_pin_files_in_global_invalidators() {
+        let (_tmp, repo) = mk_repo(&[
+            ("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n"),
+            ("src/main.rs", "fn main() {}\n"),
+            (".node-version", "22.1.0\n"),
+            ("rust-toolchain", "1.82.0\n"),
+            ("mise.toml", "[tools]\nnode = \"22\"\n"),
+            (".mise.toml", "[tools]\npython = \"3.12\"\n"),
+        ]);
+        let cfg = Config::parse(&starter(&repo).unwrap()).unwrap();
+        for pin in [".node-version", "rust-toolchain", "mise.toml", ".mise.toml"] {
+            assert!(
+                cfg.global_invalidators.contains(&pin.to_string()),
+                "missing {pin} in {:?}",
+                cfg.global_invalidators
+            );
+        }
     }
 }

@@ -43,6 +43,9 @@ enum Cmd {
         report: Option<PathBuf>,
         #[arg(long)]
         json: bool,
+        /// Exit 1 if any finding matches these kinds (comma-separated: broken, flaky, slow, imprecise, structure, any).
+        #[arg(long, value_delimiter = ',')]
+        fail_on: Vec<String>,
     },
     /// Turn a replay report into the next config: promote checks that earned
     /// it, demote any that missed, refresh durations and failure rates.
@@ -107,8 +110,17 @@ enum Cmd {
         #[arg(long)]
         transition_label: bool,
         /// Schema 2: days of history before the held-out period to train on (0: all).
-        #[arg(long, default_value_t = 21)]
+        #[arg(long, default_value_t = 30)]
         window_days: i64,
+        /// Schema 2: minimum positive training labels required before expanding the window (0: disable).
+        #[arg(long, default_value_t = 20)]
+        min_positives: usize,
+        /// Schema 2: maximum days adaptive window expansion may reach.
+        #[arg(long, default_value_t = 90)]
+        max_window_days: i64,
+        /// Schema 2: exponential recency decay half-life in days (<= 0: disable decay).
+        #[arg(long, default_value_t = 14.0)]
+        half_life_days: f64,
         /// Schema 2: days of trailing label-lag purge before the held-out split (0: none).
         #[arg(long, default_value_t = 0)]
         label_lag_days: i64,
@@ -227,6 +239,9 @@ enum Cmd {
     Generate {
         #[arg(long)]
         check: bool,
+        /// Also generate or check .github/workflows/gate-maintain.yml.
+        #[arg(long)]
+        maintain: bool,
     },
     /// Install the pre-push hook (or Claude Code Stop hook with --claude) that runs the local tier.
     Hook {
@@ -396,6 +411,7 @@ enum ShardCmd {
         /// The history directory `gate fetch` wrote.
         #[arg(long)]
         history: PathBuf,
+        /// Check ID(s) to advise; omit to advise every check in the config.
         #[arg(long)]
         check: Vec<String>,
         /// Seconds a run should take at p90.
@@ -403,6 +419,9 @@ enum ShardCmd {
         target: u64,
         #[arg(long, default_value_t = 6)]
         max: usize,
+        /// Write proposed shard counts to ci.config.json and regenerate workflows.
+        #[arg(long)]
+        apply: bool,
     },
     /// Write a pytest-split durations file from the timings.
     Pytest {
@@ -594,7 +613,11 @@ fn sh(repo: &Path, command: &str, env: &[(&str, String)]) -> Result<i32> {
 fn real_main() -> Result<()> {
     let cli = Cli::parse();
     match &cli.cmd {
-        Cmd::Diagnose { results, junit, report, json } => {
+        Cmd::Diagnose { results, junit, report, json, fail_on } => {
+            let parsed_fail_on: Vec<gate::diagnose::FailOn> = fail_on
+                .iter()
+                .map(|s| gate::diagnose::FailOn::parse(s))
+                .collect::<Result<Vec<_>>>()?;
             let cfg = load_config(&cli)?;
             let dir = results.clone().unwrap_or_else(|| gate_dir(&cli).join("results"));
             let mut found: Vec<gate::diagnose::RunResult> = Vec::new();
@@ -627,22 +650,27 @@ fn real_main() -> Result<()> {
                 Some(p) => Some(serde_json::from_str(&std::fs::read_to_string(p)?)?),
                 None => None,
             };
-            let (missing, undeclared, barrels) = match Repo::open(&cli.repo) {
-                Ok(r) => (
-                    gate::init::missing(&r, &cfg).unwrap_or_default(),
-                    gate::diagnose::undeclared_reads(&r, &cfg, "HEAD").unwrap_or_default(),
-                    gate::diagnose::barrel_findings(&r, &cfg, "HEAD").unwrap_or_default(),
-                ),
-                Err(_) => (Vec::new(), Vec::new(), Vec::new()),
+            let (missing, repo_extra) = match Repo::open(&cli.repo) {
+                Ok(r) => {
+                    let cache_path = r.dir().join(".gate/parse-cache.json");
+                    let shared = gate::imports::SharedParseCache::open_shared(&r, &cache_path);
+                    let missing = gate::init::missing(&r, &cfg).unwrap_or_default();
+                    let extra = gate::diagnose::repo_findings(&r, &cfg, "HEAD", Some(Arc::clone(&shared))).unwrap_or_default();
+                    let _ = shared.save_shared(&r, &cache_path);
+                    (missing, extra)
+                }
+                Err(_) => (Vec::new(), Vec::new()),
             };
             let mut findings = gate::diagnose::diagnose(&gate::diagnose::Inputs { cfg: &cfg, results: &found, timings: &timings, history: &history, report: report.as_ref(), missing: &missing });
-            findings.extend(gate::diagnose::undeclared_findings(&undeclared));
-            findings.extend(barrels);
+            findings.extend(repo_extra);
             findings.sort_by_key(|f| f.kind);
             if *json {
                 println!("{}", serde_json::to_string_pretty(&findings)?);
             } else {
                 print!("{}", gate::diagnose::text(&findings));
+            }
+            if gate::diagnose::should_fail(&findings, &parsed_fail_on) {
+                std::process::exit(1);
             }
             Ok(())
         }
@@ -703,13 +731,16 @@ fn real_main() -> Result<()> {
             );
             Ok(())
         }
-        Cmd::Train { rows, out, report, split, dynamic, deferred_only, trees, depth, eval_only, schema, transition_label, window_days, label_lag_days, neg_rate, drop, ablations, all_checks, all_results, learning_rate, min_child_weight, measured_model } if *schema == 2 => {
+        Cmd::Train { rows, out, report, split, dynamic, deferred_only, trees, depth, eval_only, schema, transition_label, window_days, min_positives, max_window_days, half_life_days, label_lag_days, neg_rate, drop, ablations, all_checks, all_results, learning_rate, min_child_weight, measured_model } if *schema == 2 => {
             let rows = gate::train::read_rows(rows)?;
             let opts = gate::train::Options2 {
                 split: *split,
                 params: gate::predict::Params { trees: *trees, depth: *depth, learning_rate: *learning_rate, min_child_weight: *min_child_weight, ..Default::default() },
                 transitions: *transition_label,
                 window_days: (*window_days > 0).then_some(*window_days),
+                min_positives: *min_positives,
+                max_window_days: *max_window_days,
+                recency_half_life_days: (*half_life_days > 0.0).then_some(*half_life_days),
                 label_lag_days: *label_lag_days,
                 neg_rate: *neg_rate,
                 drop: drop.clone(),
@@ -1080,20 +1111,36 @@ fn real_main() -> Result<()> {
             // 3: nothing failed, the record only waits for the ready tier (a draft).
             std::process::exit(if problems.is_empty() { 3 } else { 1 });
         }
-        Cmd::Generate { check } => {
+        Cmd::Generate { check, maintain } => {
             let cfg = load_config(&cli)?;
             let want = generate::workflow(&cfg);
             let path = cli.repo.join(generate::WORKFLOW_PATH);
+            let with_maintain = *maintain || cfg.maintain.as_ref().is_some_and(|m| m.enabled);
+            let maintain_path = cli.repo.join(generate::MAINTAIN_WORKFLOW_PATH);
             if *check {
                 let have = std::fs::read_to_string(&path).unwrap_or_default();
                 if have != want {
                     bail!("{} is out of date with the config; run `gate generate` and commit the result", generate::WORKFLOW_PATH);
                 }
                 println!("gate: {} matches the config", generate::WORKFLOW_PATH);
+                if with_maintain {
+                    let want_m = generate::maintain_workflow(&cfg);
+                    let have_m = std::fs::read_to_string(&maintain_path).unwrap_or_default();
+                    if have_m != want_m {
+                        let flag = if cfg.maintain.as_ref().is_some_and(|m| m.enabled) { "" } else { " --maintain" };
+                        bail!("{} is out of date with the config; run `gate generate{flag}` and commit the result", generate::MAINTAIN_WORKFLOW_PATH);
+                    }
+                    println!("gate: {} matches the config", generate::MAINTAIN_WORKFLOW_PATH);
+                }
             } else {
                 std::fs::create_dir_all(path.parent().unwrap())?;
                 std::fs::write(&path, want)?;
                 println!("gate: wrote {}", generate::WORKFLOW_PATH);
+                if with_maintain {
+                    std::fs::create_dir_all(maintain_path.parent().unwrap())?;
+                    std::fs::write(&maintain_path, generate::maintain_workflow(&cfg))?;
+                    println!("gate: wrote {}", generate::MAINTAIN_WORKFLOW_PATH);
+                }
             }
             Ok(())
         }
@@ -1162,15 +1209,49 @@ fn real_main() -> Result<()> {
                         None => println!("{}", serde_json::to_string_pretty(&plan)?),
                     }
                 }
-                ShardCmd::Advise { history, check, target, max } => {
+                ShardCmd::Advise { history, check, target, max, apply } => {
                     let cfg = load_config(&cli)?;
                     let jobs: Vec<gate::actions::Job> = gate::actions::read_jsonl(&history.join("jobs.jsonl"))?;
                     let tests = gate::testlog::load(&history.join("tests.jsonl"))?;
-                    for id in check {
-                        if !cfg.checks.contains_key(id) {
-                            bail!("no check {id} in the config");
+                    let ids: Vec<String> = if check.is_empty() {
+                        cfg.checks.keys().cloned().collect()
+                    } else {
+                        for id in check {
+                            if !cfg.checks.contains_key(id) {
+                                bail!("no check {id} in the config");
+                            }
                         }
-                        println!("{}", shard::advise(&cfg, id, &jobs, &tests, *target as f64, *max));
+                        check.clone()
+                    };
+                    let mut advices = Vec::with_capacity(ids.len());
+                    for id in &ids {
+                        let advice = shard::advise_check(&cfg, id, &jobs, &tests, *target as f64, *max);
+                        println!("{}", advice.markdown);
+                        advices.push(advice);
+                    }
+                    if *apply {
+                        let cfg_path = cli.config.clone().unwrap_or_else(|| cli.repo.join("ci.config.json"));
+                        let before = std::fs::read_to_string(&cfg_path).context("--apply edits ci.config.json")?;
+                        let after = shard::apply_advice(&before, &advices)?;
+                        if after != before {
+                            std::fs::write(&cfg_path, &after)?;
+                            let updated = Config::parse(&after)?;
+                            let wf_path = cli.repo.join(generate::WORKFLOW_PATH);
+                            if let Some(dir) = wf_path.parent() {
+                                std::fs::create_dir_all(dir)?;
+                            }
+                            std::fs::write(&wf_path, generate::workflow(&updated))?;
+                            if updated.maintain.as_ref().is_some_and(|m| m.enabled) {
+                                let m_path = cli.repo.join(generate::MAINTAIN_WORKFLOW_PATH);
+                                if let Some(dir) = m_path.parent() {
+                                    std::fs::create_dir_all(dir)?;
+                                }
+                                std::fs::write(&m_path, generate::maintain_workflow(&updated))?;
+                            }
+                            eprintln!("gate: updated shards in {} and regenerated workflow", cfg_path.display());
+                        } else {
+                            eprintln!("gate: shard advice made no changes to {}", cfg_path.display());
+                        }
                     }
                 }
                 ShardCmd::Pytest { suite, out } => {
@@ -1328,14 +1409,15 @@ fn real_main() -> Result<()> {
             cfg_enforced.mode = gate::config::Mode::Enforce;
             cfg_enforced.checks.values_mut().for_each(|c| c.mode = None);
             // Validate repository upfront before spawning worker threads.
-            let _ = Repo::open(&cli.repo)?;
+            let root_repo = Repo::open(&cli.repo)?;
+            let cache_path = root_repo.dir().join(".gate/parse-cache.json");
             let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)?.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|e| e == "json")).collect();
             paths.sort();
             if let Some(n) = limit {
                 paths.truncate(*n);
             }
             let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(paths.len().max(1));
-            let shared = gate::imports::SharedParseCache::new();
+            let shared = gate::imports::SharedParseCache::open_shared(&root_repo, &cache_path);
             let cfg_policy = cfg.policy_hash();
             let next = AtomicUsize::new(0);
             let same = AtomicUsize::new(0);
@@ -1378,6 +1460,7 @@ fn real_main() -> Result<()> {
                     });
                 }
             });
+            let _ = shared.save_shared(&root_repo, &cache_path);
             let same = same.load(Ordering::Relaxed);
             let mut different = different.into_inner().unwrap();
             different.sort_by_key(|(idx, _)| *idx);

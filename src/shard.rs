@@ -398,19 +398,62 @@ fn executions(cfg: &Config, id: &str, jobs: &[Job], tests: &HashMap<u64, JobTest
     (steps, "steps that run a part of its command")
 }
 
+/// Structured shard sizing advice for one check.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Advice {
+    pub check: String,
+    pub runs: usize,
+    pub basis: &'static str,
+    pub setup_p50_seconds: f64,
+    pub target_seconds: f64,
+    pub current_shards: u32,
+    pub proposed_shards: Option<u32>,
+    pub floor_p90_seconds: f64,
+    pub markdown: String,
+}
+
 /// How many balanced shards bring a check's slow runs under `target` seconds, from
 /// its observed runs. Assumes each shard pays the full setup again and the units are
 /// dealt longest first, which is the best any split can do.
-pub fn advise(cfg: &Config, id: &str, jobs: &[Job], tests: &HashMap<u64, JobTests>, target: f64, max: usize) -> String {
+pub fn advise_check(
+    cfg: &Config,
+    id: &str,
+    jobs: &[Job],
+    tests: &HashMap<u64, JobTests>,
+    target: f64,
+    max: usize,
+) -> Advice {
+    let current_shards = cfg.checks[id].shards;
     let (runs, basis) = executions(cfg, id, jobs, tests);
     let mut o = String::new();
     if runs.is_empty() {
         let _ = writeln!(o, "{id}: no successful runs in this history");
-        return o;
+        return Advice {
+            check: id.to_string(),
+            runs: 0,
+            basis,
+            setup_p50_seconds: 0.0,
+            target_seconds: target,
+            current_shards,
+            proposed_shards: None,
+            floor_p90_seconds: 0.0,
+            markdown: o,
+        };
     }
     if runs.iter().all(|r| r.units.is_empty()) {
         let _ = writeln!(o, "{id}: no per-file rows, and no job step runs a part of its command, so nothing says how the work splits");
-        return o;
+        return Advice {
+            check: id.to_string(),
+            runs: runs.len(),
+            basis,
+            setup_p50_seconds: 0.0,
+            target_seconds: target,
+            current_shards,
+            proposed_shards: None,
+            floor_p90_seconds: 0.0,
+            markdown: o,
+        };
     }
     let billing_unit = cfg
         .runners
@@ -441,7 +484,62 @@ pub fn advise(cfg: &Config, id: &str, jobs: &[Job], tests: &HashMap<u64, JobTest
         Some(n) => writeln!(o, "\nProposal: {n} shard{}.", if n == 1 { "" } else { "s" }),
         None => writeln!(o, "\nNo shard count up to {max} gets p90 under {target:.0} s: setup plus the single largest {} is {floor:.0} s at p90.", if basis == "test files" { "test file" } else { "step" }),
     };
-    o
+    Advice {
+        check: id.to_string(),
+        runs: runs.len(),
+        basis,
+        setup_p50_seconds: setup,
+        target_seconds: target,
+        current_shards,
+        proposed_shards: pick.and_then(|n| u32::try_from(n).ok()),
+        floor_p90_seconds: floor,
+        markdown: o,
+    }
+}
+
+/// Markdown shard sizing report for one check.
+pub fn advise(cfg: &Config, id: &str, jobs: &[Job], tests: &HashMap<u64, JobTests>, target: f64, max: usize) -> String {
+    advise_check(cfg, id, jobs, tests, target, max).markdown
+}
+
+/// Apply shard sizing advice to `ci.config.json`, preserving JSON key order and
+/// unrelated fields. Updates `checks[id]["shards"]` only when `proposed_shards`
+/// is `Some(n)` and differs from `current_shards`.
+pub fn apply_advice(config_text: &str, advices: &[Advice]) -> Result<String> {
+    let mut root: serde_json::Value =
+        serde_json::from_str(config_text).context("the config is not JSON; apply shard advice by hand")?;
+    let mut changed = false;
+    for advice in advices {
+        let Some(proposed) = advice.proposed_shards else { continue };
+        if proposed == advice.current_shards {
+            continue;
+        }
+        let Some(check) = root
+            .get_mut("checks")
+            .and_then(|c| c.get_mut(&advice.check))
+            .and_then(|c| c.as_object_mut())
+        else {
+            continue;
+        };
+        if proposed == 1 {
+            if check.shift_remove("shards").is_some() {
+                changed = true;
+            }
+        } else {
+            let new_val = serde_json::Value::from(proposed);
+            if check.get("shards") != Some(&new_val) {
+                check.insert("shards".into(), new_val);
+                changed = true;
+            }
+        }
+    }
+    if !changed {
+        Config::parse(config_text)?;
+        return Ok(config_text.to_string());
+    }
+    let out = serde_json::to_string_pretty(&root)? + "\n";
+    Config::parse(&out)?;
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -612,5 +710,136 @@ mod tests {
                 "slow_plain.test.ts",
             ]
         );
+    }
+
+    #[test]
+    fn advise_check_returns_structured_advice_and_advise_delegates() {
+        let c = cfg();
+        let jobs = [job(1, "Web: types", &[("Set up job", 10), ("Run bun run build", 20), ("Run bun run lint", 120), ("Run bun run tsc", 100)])];
+        let advice = advise_check(&c, "web:types", &jobs, &HashMap::new(), 180.0, 3);
+        assert_eq!(advice.check, "web:types");
+        assert_eq!(advice.runs, 1);
+        assert_eq!(advice.basis, "steps that run a part of its command");
+        assert!((advice.setup_p50_seconds - 30.0).abs() < 1e-9);
+        assert!((advice.target_seconds - 180.0).abs() < 1e-9);
+        assert_eq!(advice.current_shards, 1);
+        assert_eq!(advice.proposed_shards, Some(2));
+        assert!((advice.floor_p90_seconds - 150.0).abs() < 1e-9);
+        assert_eq!(advice.markdown, advise(&c, "web:types", &jobs, &HashMap::new(), 180.0, 3));
+
+        let json = serde_json::to_value(&advice).unwrap();
+        assert_eq!(json["check"], "web:types");
+        assert_eq!(json["runs"], 1);
+        assert_eq!(json["setupP50Seconds"].as_f64(), Some(30.0));
+        assert_eq!(json["targetSeconds"].as_f64(), Some(180.0));
+        assert_eq!(json["currentShards"], 1);
+        assert_eq!(json["proposedShards"], 2);
+        assert_eq!(json["floorP90Seconds"].as_f64(), Some(150.0));
+
+        let empty = advise_check(&c, "web:types", &[], &HashMap::new(), 180.0, 3);
+        assert_eq!(empty.runs, 0);
+        assert_eq!(empty.proposed_shards, None);
+        assert_eq!(empty.markdown, advise(&c, "web:types", &[], &HashMap::new(), 180.0, 3));
+    }
+
+    #[test]
+    fn apply_advice_updates_shards_preserves_key_order_and_validates() {
+        let config_text = r#"{
+  "schema": 1,
+  "mode": "shadow",
+  "checks": {
+    "web:types": {
+      "project": "web",
+      "ciJobs": ["Web: types"],
+      "command": "bun run lint && bun run tsc",
+      "estimateSeconds": 250
+    },
+    "api:unit": {
+      "project": "api",
+      "command": "cargo test",
+      "shards": 4
+    }
+  },
+  "defaultBranch": "develop"
+}
+"#;
+        let parsed = Config::parse(config_text).unwrap();
+        let jobs = [job(1, "Web: types", &[("Set up job", 10), ("Run bun run build", 20), ("Run bun run lint", 120), ("Run bun run tsc", 100)])];
+        let advice = advise_check(&parsed, "web:types", &jobs, &HashMap::new(), 180.0, 4);
+        assert_eq!(advice.proposed_shards, Some(2));
+
+        let updated = apply_advice(config_text, &[advice]).unwrap();
+        assert!(updated.ends_with('\n'));
+        let reparsed = Config::parse(&updated).unwrap();
+        assert_eq!(reparsed.checks["web:types"].shards, 2);
+        assert_eq!(reparsed.checks["api:unit"].shards, 4);
+        assert_eq!(reparsed.default_branch, "develop");
+        assert_eq!(reparsed.checks["web:types"].estimate_seconds, 250);
+
+        let val: serde_json::Value = serde_json::from_str(&updated).unwrap();
+        let root_keys: Vec<&str> = val.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(root_keys, vec!["schema", "mode", "checks", "defaultBranch"]);
+        let check_keys: Vec<&str> = val["checks"].as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(check_keys, vec!["web:types", "api:unit"]);
+        let web_keys: Vec<&str> = val["checks"]["web:types"].as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(web_keys, vec!["project", "ciJobs", "command", "estimateSeconds", "shards"]);
+    }
+
+    #[test]
+    fn apply_advice_removes_shards_when_proposing_one_and_preserves_order() {
+        let config_text = r#"{
+  "schema": 1,
+  "checks": {
+    "web:types": {
+      "project": "web",
+      "shards": 3,
+      "ciJobs": ["Web: types"],
+      "command": "bun run lint && bun run tsc"
+    }
+  }
+}
+"#;
+        let parsed = Config::parse(config_text).unwrap();
+        let jobs = [job(1, "Web: types", &[("Set up job", 10), ("Run bun run lint", 40), ("Run bun run tsc", 30)])];
+        let advice = advise_check(&parsed, "web:types", &jobs, &HashMap::new(), 180.0, 4);
+        assert_eq!(advice.current_shards, 3);
+        assert_eq!(advice.proposed_shards, Some(1));
+
+        let updated = apply_advice(config_text, &[advice]).unwrap();
+        let reparsed = Config::parse(&updated).unwrap();
+        assert_eq!(reparsed.checks["web:types"].shards, 1);
+
+        let val: serde_json::Value = serde_json::from_str(&updated).unwrap();
+        let web_keys: Vec<&str> = val["checks"]["web:types"].as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(web_keys, vec!["project", "ciJobs", "command"]);
+    }
+
+    #[test]
+    fn apply_advice_is_noop_when_unchanged_or_none() {
+        let config_text = r#"{ "schema": 1, "checks": { "web:types": { "project": "web", "shards": 2, "ciJobs": ["Web: types"], "command": "bun run lint && bun run tsc" } } }"#;
+        let parsed = Config::parse(config_text).unwrap();
+        let jobs = [job(1, "Web: types", &[("Set up job", 10), ("Run bun run build", 20), ("Run bun run lint", 120), ("Run bun run tsc", 100)])];
+
+        let same = advise_check(&parsed, "web:types", &jobs, &HashMap::new(), 180.0, 4);
+        assert_eq!(same.current_shards, 2);
+        assert_eq!(same.proposed_shards, Some(2));
+        assert_eq!(apply_advice(config_text, &[same]).unwrap(), config_text);
+
+        let none = advise_check(&parsed, "web:types", &jobs, &HashMap::new(), 100.0, 4);
+        assert_eq!(none.proposed_shards, None);
+        assert_eq!(apply_advice(config_text, &[none]).unwrap(), config_text);
+
+        let bad = Advice {
+            check: "web:types".into(),
+            runs: 1,
+            basis: "test files",
+            setup_p50_seconds: 10.0,
+            target_seconds: 60.0,
+            current_shards: 2,
+            proposed_shards: Some(0),
+            floor_p90_seconds: 20.0,
+            markdown: String::new(),
+        };
+        assert!(apply_advice(config_text, &[bad]).is_err());
     }
 }

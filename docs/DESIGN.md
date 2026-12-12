@@ -5,8 +5,10 @@ agents open and push most pull requests. Its centre is a decision engine: for
 every commit it decides what must run, what may run early, where, on what
 runner and why, and writes that down as a record anyone can replay.
 
-How to measure it on your own history is in [REPLAY.md](REPLAY.md). What v0 does not do yet
-is listed under [Scope](#scope).
+How to measure it on your own history is in [REPLAY.md](REPLAY.md). For the
+production prerequisites checklist, phased rollout playbook, 10× agentic
+guidelines, and operational runbook, see [ADOPTION.md](ADOPTION.md). What v0
+does not do yet is listed under [Scope](#scope).
 
 ## Architecture
 
@@ -36,8 +38,14 @@ Two steps, split on purpose:
 
 - **`facts`** (`src/engine.rs`) reads two git trees and the config. Everything
   it reads is addressed by tree or blob id, so it depends on content and never
-  on a working directory. Import parses are cached by blob id: the same file
-  content is never parsed twice, across commits included.
+  on a working directory. Import parses are cached by `(lang, blob_oid)` in
+  memory and persisted to `.gate/parse-cache.json` (plus mirrored under
+  `--git-common-dir` across parallel git worktrees, and cached in CI): the same
+  file content is never parsed twice across commits or runs. In `gate/0.5`,
+  root toolchain pins (`.nvmrc`, `.node-version`, `.python-version`,
+  `rust-toolchain*`, `.tool-versions`, `mise.toml`, `go.mod`/`go.work` version
+  directives, `Dockerfile` `FROM` lines) and optional `envFiles` globs fold
+  directly into the check input hash with zero extra git subprocesses.
 - **`decide`** takes the facts plus two things that are not content: the
   ledger/cache answers and the history. Both are written into the record, so a
   replay feeds `decide` the recorded answers and must reproduce the record
@@ -286,8 +294,13 @@ The learner is gradient-boosted trees written in this crate: logistic loss,
 depth-3 trees, quantile-binned splits with a learned direction for missing
 values, a fixed seed for row subsampling, the tree count chosen by log loss on
 the last fifth of the training window. The evidence ranker trains on the
-deferred candidates of a rolling window (21 days by default; `--window-days`),
-optionally with negatives downsampled (`--neg-rate`, weighted back up).
+deferred candidates of an adaptive rolling window (`--window-days 30` by
+default, expanding through `[45, 60, 90]` up to `--max-window-days 90` only
+when fewer than `--min-positives 20` positive training examples exist in the
+30-day window so low-volume repos never starve), with deterministic exponential
+recency decay (`--half-life-days 14`, using platform-independent `det_exp`) on
+training rows while validation and calibration slices remain unweighted, and
+optional negative downsampling (`--neg-rate`, weighted back up).
 
 **Evaluation** is a strict time split: the window before the first 60% of
 commits trains, its last fifth calibrates, the rest is held out and the history
@@ -363,7 +376,7 @@ records and policy hashes are exactly what they were without a model.
 ## Config schema (`ci.config.json`)
 
 `ci.config.ts` is also accepted: it is evaluated once to JSON by bun or node,
-and the JSON is what gets hashed.
+and the JSON is what gets hashed. The engine policy tag is `gate/0.5`.
 
 | Field | Meaning |
 | --- | --- |
@@ -373,16 +386,21 @@ and the JSON is what gets hashed.
 | `workspaces`, `projects` | Extra workspace globs; projects no manifest declares |
 | `edges` | Cross-language edges: `{from, to, why}` |
 | `globalInvalidators` | Globs whose change selects everything |
+| `envFiles` | Optional globs folded into the per-tree toolchain/environment fingerprint (changes also trigger `GLOBAL_INVALIDATOR`) |
 | `rules` | `{paths, run, why}`; `run` is check ids, `all` or `none` |
 | `databases` | Name → schema and migration globs |
 | `generated` | Build outputs that are not committed |
 | `generatedSources` | Build output (a glob) -> the committed files it is built from, such as the bundler's entry and the build script |
 | `checks` | See below |
 | `runners` | Name → `{label, vcpu, usdPerMinute, billingUnitSeconds}`: the price table |
-| `ranking` | `{pushBudget, minScore, pushMinutes, lateCostMinutes}`; `lateCostMinutes` only with a schema-2 model |
+| `ranking` | `{pushBudget, minScore, pushMinutes, lateCostMinutes, explorePermille}`; `lateCostMinutes` only with a schema-2 model; `explorePermille` deterministically audits deferred checks at push |
 | `requiredChecks` | `{name, checks}`: one commit status the gate job posts per required check name |
 | `readyLabel` | Label that moves a pull request to the ready tier |
 | `setup`, `services`, `install` | Shell setup lines, service containers by need, and how CI gets the binary |
+| `ledgerBackend` | `cache` (default, Actions cache + artifact snapshot) or `git-ref` (orphan `refs/gate/ledger`) |
+| `batchSeconds` | Optional duration threshold (seconds) to bin-pack short checks sharing a runner & service profile into one job |
+| `baseConfig` | When `true`, `plan` runs `--base-config` so PRs evaluate against `base_sha:ci.config.json` and cannot weaken their own rules |
+| `maintain` | Optional self-maintaining CI workflow config: `{enabled, schedule, windowDays, workflow, proveChecks, proveMutants, maxEscapesPerYear, branch}` |
 | `ciIgnoreJobs`, `ciInfraSteps` | For replay: aggregate job names, and step names whose failure is infrastructure |
 
 Per check:
@@ -395,39 +413,56 @@ Per check:
 | `needs`, `databases` | Services, and databases whose schema invalidates the check |
 | `from` | Earliest tier where the check is required (default `ready`) |
 | `runner`, `shards`, `estimateSeconds` | Sizing and the fallback duration |
-| `mode` | Per-check `shadow` or `enforce` |
+| `mode` | Per-check `shadow` or `enforce` (overrides top-level `mode`) |
 | `junit` | JUnit reports the command writes. `gate run` reads them to name failing, flaky and slow tests |
+| `shardFiles` | Timings file key and test file glob, for time-based shards |
+| `semanticHash` | Opt-in comment/whitespace/docstring-insensitive hashing (fails open to raw blob hashes on parse uncertainty) |
+| `symbolMap` | Opt-in static symbol and pure barrel-file pruning for mapped suites |
+| `quarantine` | Explicit reviewed quarantine entries `{test, why, fixedIn, expires}` (run non-blockingly; expired entries flagged by `gate diagnose`) |
 | `ciJobs` | Names the check's job had in hand-written CI, for replay |
 
 Unknown fields are rejected, so a typo cannot silently disable a rule.
 
 ## Generated workflow
 
-`gate generate` writes one static file, `.github/workflows/gate.yml`:
+`gate generate` writes `.github/workflows/gate.yml` (and, with `--maintain` or
+`maintain.enabled: true`, `.github/workflows/gate-maintain.yml`):
 
-- **`plan`** checks the workflow for drift, restores the ledger, runs
-  `gate decide --tier auto`, uploads the record and emits one matrix per service
-  profile.
+- **`plan`** checks the workflow for drift, restores the ledger and persistent
+  OID parse cache (`.gate/parse-cache.json`), runs `gate decide --tier auto`,
+  saves the parse cache under a content-addressed key, uploads the record +
+  ledger snapshot, and emits one matrix per service profile.
 - **`run-<profile>`** (one per distinct `needs` set) is a matrix job that runs
-  `gate run` for each item. There is no generated `if:` per path.
-- **`gate`** runs once with `if: always()`. It records passes in the ledger
-  and saves it, then posts one commit status per name in `requiredChecks`:
-  success only when a record for the head SHA exists, was made under this
-  commit's policy, and every item the name covers passed with the recorded hash
-  or is a ledger hit the ledger confirms. One job rather than one per name,
-  because every job bills at least a full minute on every push. Posting needs
-  `statuses: write`, which a pull request from a fork does not get: its
+  `gate run` for each item (or batch of short checks when `batchSeconds` is set).
+  There is no generated `if:` per path.
+- **`gate`** (`verify`) runs once with `if: always()`. It records passes in the
+  ledger, compacts stale entries (`gate ledger compact --max-age-days <ttl>`,
+  default 30), saves/syncs the ledger, then posts one commit status per name in
+  `requiredChecks`: `success` only when a record for the head SHA exists, was
+  made under this commit's policy at tier `>= ready`, and every item the name
+  covers passed with the recorded hash or is a verified ledger hit; `pending`
+  (exit `3`) for draft PRs awaiting the ready tier. One job rather than one per
+  name, because every job bills at least a full minute on every push. Posting
+  needs `statuses: write`, which a pull request from a fork does not get: its
   required statuses stay pending until a maintainer reruns it from a branch.
 - `concurrency` with `cancel-in-progress` cancels the superseded run of a pull
   request.
+- **`gate-maintain.yml`** (opt-in weekly schedule + `workflow_dispatch`): runs
+  `gate init --update`, fetches the last `windowDays` (default 30) of CI
+  history, replays, runs `gate learn --policy risk-budget --apply`, retrains
+  `.gate/model.json` on the 30-day adaptive window, runs `gate prove --mutate`
+  on configured `proveChecks`, compacts the ledger, regenerates workflows, and
+  opens/updates a single reviewable pull request on `maintain.branch` if any
+  tracked file changed.
 
 A workflow skipped by `paths:` leaves a required check pending forever, and a
 job skipped by `if:` reports success. Both traps are gone because the workflow
 has no `paths:` filter and the job that posts the required names always runs
 and demands proof.
 
-Changes to `ci.config.json` and `gate.yml` should be owned in `CODEOWNERS`, or
-an agent can relax its own gate. `gate` does not write `CODEOWNERS`.
+Changes to `ci.config.json`, `gate*.yml`, and `.gate/model.json` should be
+owned in `CODEOWNERS`, or an agent can relax its own gate. `gate` does not
+write `CODEOWNERS` (see [ADOPTION.md](ADOPTION.md)).
 
 ## How each problem maps to a feature
 
@@ -488,7 +523,8 @@ statistics only decide when a rule has earned trust.
 | `.gate/model.json` | Yes, when trained | The advisory ranking and flaky models. Written by `gate train`; its hash is part of the policy |
 | `.gate/risk.json` | Optional | The results gate has seen, which a schema-2 model reads as evidence. Written by `gate train`; not part of the policy, because each record holds the evidence it read |
 | `.gate/timings.json` | Optional | Per-test-file durations for shard packing |
-| `.gate/ledger.jsonl` | No (CI cache) | `(check, input hash)` pairs that passed |
+| `.gate/ledger.jsonl` | No (CI cache / `git-ref`) | `(check, input hash)` pairs that passed (also mirrored under `--git-common-dir` across parallel worktrees) |
+| `.gate/parse-cache.json` | No (CI cache) | Persistent versioned OID-keyed TS/JS/Python/Go import parse cache (`50_000`-entry / 30-day TTL cap; shared across worktrees via `--git-common-dir`) |
 | `.gate/decision.json`, `.gate/records/`, `.gate/results/` | No | Decision records and results of the current run |
 
 `gate init` writes a `.gitignore` that keeps exactly the committed files. A
@@ -510,29 +546,30 @@ Three properties make it workable without a person in the loop:
 ### Feedback an agent can act on
 
 `gate diagnose` returns a ranked list of findings. Each one names a check, a
-file or a test, gives the evidence, and states the smallest fix.
+file or a test, gives the evidence, and states the smallest fix. Pass
+`--fail-on <kind>` (`broken`, `flaky`, `slow`, `imprecise`, `structure`, or
+`any`, comma-separated) in CI to exit `1` when matching findings appear.
 
 | Kind | Source | Example |
 | --- | --- | --- |
 | `broken` | JUnit reports of the run | Test name, file and the first lines of the failure message |
-| `flaky` | A retried pass in the same report; history for whole checks | "Failed and passed on the same content": do not touch product code |
-| `slow` | JUnit times, `.gate/timings.json`, `.gate/history.json` | A 10 s test; a file that is a quarter of its suite; an unsharded 10-minute check |
-| `imprecise` | Replay report | A check selected on 90% of commits; a rule that skipped a real failure; import-map fallbacks |
-| `structure` | The repo's manifests, `.gate/history.json` | A project script no check runs; a 25 s check first required at `ready`; a 6-minute check required on every push |
+| `flaky` | A retried pass in the same report; `shard_files` neighborhood comparison; history | "Failed and passed on the same content" or `ORDER_DEPENDENT_SUSPECT`: do not touch product code |
+| `slow` | JUnit times, `.gate/timings.json`, `.gate/history.json` | A 10 s test; a file that is a quarter of its suite; an unsharded 10-minute check (`gate shard advise --apply`) |
+| `imprecise` | Replay report, static import map, repo tree | A check selected on 90% of commits; a miss; barrel hotspots (`≥80%` fan-out); over-broad `globalInvalidators` or `run: ["all"]` rules; `generated` fallbacks without `generatedSources` |
+| `structure` | Repo manifests, `HEAD` tree, `.gate/history.json` | A project script no check runs; undeclared runtime readers; dead globs matching 0 files in `reads`/`inputs`/`unaffectedBy`/`generatedSources`/`databases`/`envFiles`/non-inert `rules`; expired quarantines; a check at the wrong tier for its duration |
 
 Telling flaky from broken matters most for agents: without it, an agent
-"fixes" working code until the retry happens to pass. `imprecise` findings are
-config changes and are marked as needing review.
+"fixes" working code until the retry happens to pass. `imprecise` and
+`structure` config findings are marked as needing review.
 
 ## Rollout
 
-1. **Replay.** `gate fetch`, then `gate replay`: decide every historical commit
-   and compare with what CI found.
-2. **Shadow.** Commit the config with `"mode": "shadow"`. Everything runs as
-   today; each record says what it would have skipped.
-3. **Enforce per check** through `gate learn`, once a check has 300 non-flaky
-   failures with zero misses (miss rate below 1% at 95% confidence). Keep a
-   nightly full run on main as a permanent audit.
+1. **Shadow.** `gate init` and `gate generate` with `"mode": "shadow"`, `CODEOWNERS`, and `"baseConfig": true`. Everything runs as today; each record says what it would have skipped.
+2. **Precision & Proving.** `gate diagnose`, `gate trace <check>`, and `gate prove <check> --mutate 20` until zero mutants escape.
+3. **Enforce per check** through `gate learn --policy risk-budget --apply` (SAVI risk-budget with Bonferroni control, or `--policy fixed --promote-after 300`), plus `gate train --window-days 30` and weekly `gate-maintain.yml` PRs. Keep a nightly full run on main as a permanent audit.
+
+See [ADOPTION.md](ADOPTION.md) for the complete prerequisites checklist, phased
+rollout playbook, agentic worktree setup, and operational runbook.
 
 ## Scope
 

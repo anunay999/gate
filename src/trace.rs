@@ -303,10 +303,36 @@ fn run_with_strace(repo_dir: &Path, command: &str) -> Result<Vec<String>> {
     Ok(parse_strace_opens(&raw, repo_dir))
 }
 
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn find_in_path(bin: &str, path_env: &str) -> Option<PathBuf> {
+    for dir in std::env::split_paths(path_env) {
+        let candidate = dir.join(bin);
+        if candidate.is_file() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(meta) = std::fs::metadata(&candidate) {
+                    if meta.permissions().mode() & 0o111 != 0 {
+                        return Some(candidate);
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 fn run_with_python_audit_hook(repo_dir: &Path, command: &str) -> Result<Vec<String>> {
     let hook_dir = TempPathGuard(TempPathGuard::unique_path("gate-pytrace-dir", ""));
+    let shim_dir = TempPathGuard(TempPathGuard::unique_path("gate-pytrace-bin", ""));
     let log_file = TempPathGuard(TempPathGuard::unique_path("gate-pytrace", ".log"));
     std::fs::create_dir_all(&hook_dir.0)?;
+    std::fs::create_dir_all(&shim_dir.0)?;
 
     let hook_script = r#"import os, sys
 _log = os.environ.get("GATE_TRACE_LOG")
@@ -333,17 +359,52 @@ sys.addaudithook(_gate_audit)
     let site_file = hook_dir.0.join("sitecustomize.py");
     std::fs::write(&site_file, hook_script)?;
 
+    // Prepend thin wrapper shims for python/python3/pytest so commands that
+    // explicitly set `PYTHONPATH=...` inline (e.g. `PYTHONPATH=. python3 ...`)
+    // still load our `sitecustomize.py` audit hook on macOS and non-strace hosts.
+    let existing_path = std::env::var("PATH").unwrap_or_default();
+    let hook_dir_str = hook_dir.0.to_string_lossy().to_string();
+    let mut created_shim = false;
+    for bin in ["python3", "python", "pytest", "py.test"] {
+        if let Some(real_bin) = find_in_path(bin, &existing_path) {
+            let shim_path = shim_dir.0.join(bin);
+            let script = format!(
+                "#!/bin/sh\nif [ -n \"${{PYTHONPATH:-}}\" ]; then\n  export PYTHONPATH={}:\"$PYTHONPATH\"\nelse\n  export PYTHONPATH={}\nfi\nexec {} \"$@\"\n",
+                sh_quote(&hook_dir_str),
+                sh_quote(&hook_dir_str),
+                sh_quote(&real_bin.to_string_lossy()),
+            );
+            std::fs::write(&shim_path, script)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&shim_path, std::fs::Permissions::from_mode(0o755))?;
+            }
+            created_shim = true;
+        }
+    }
+
     let existing_pypath = std::env::var("PYTHONPATH").unwrap_or_default();
     let new_pypath = if existing_pypath.is_empty() {
-        hook_dir.0.to_string_lossy().to_string()
+        hook_dir_str
     } else {
-        format!("{}:{existing_pypath}", hook_dir.0.to_string_lossy())
+        format!("{hook_dir_str}:{existing_pypath}")
+    };
+    let new_path = if created_shim {
+        if existing_path.is_empty() {
+            shim_dir.0.to_string_lossy().to_string()
+        } else {
+            format!("{}:{existing_path}", shim_dir.0.to_string_lossy())
+        }
+    } else {
+        existing_path
     };
 
     let _out = Command::new("sh")
         .arg("-c")
         .arg(command)
         .current_dir(repo_dir)
+        .env("PATH", new_path)
         .env("PYTHONPATH", new_pypath)
         .env("PYTHONSTARTUP", &site_file)
         .env("GATE_TRACE_LOG", &log_file.0)
@@ -619,6 +680,26 @@ mod tests {
         // Collapsed into `app/fixtures/**` and paired with undeclared reader `app/loader.py`!
         let suggested = report.suggested_reads.get("app/loader.py").expect("app/loader.py suggested_reads");
         assert!(suggested.iter().any(|g| g == "app/fixtures/**"), "{suggested:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn python_audit_hook_survives_inline_pythonpath_override() -> Result<()> {
+        let guard = TempPathGuard(TempPathGuard::unique_path("gate-pyhook-test", ""));
+        let dir = &guard.0;
+        std::fs::create_dir_all(dir.join("app/fixtures"))?;
+        std::fs::write(dir.join("app/fixtures/f1.txt"), "hello\n")?;
+        std::fs::write(
+            dir.join("app/loader.py"),
+            "def load():\n    return open('app/fixtures/f1.txt').read()\n",
+        )?;
+        std::fs::write(
+            dir.join("app/test_loader.py"),
+            "from app.loader import load\nassert load().strip() == 'hello'\n",
+        )?;
+
+        let opened = run_with_python_audit_hook(dir, "PYTHONPATH=. python3 app/test_loader.py")?;
+        assert!(opened.iter().any(|p| p == "app/fixtures/f1.txt"), "missing fixture in {opened:?}");
         Ok(())
     }
 }

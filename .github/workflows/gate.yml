@@ -45,9 +45,22 @@ jobs:
           path: .gate/ledger.jsonl
           key: gate-ledger-${{ github.run_id }}
           restore-keys: gate-ledger-
+      - name: Restore parse cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .gate/parse-cache.json
+          key: gate-parse-v1-${{ github.sha }}
+          restore-keys: gate-parse-v1-
       - name: Decide
         id: decide
         run: gate decide --tier auto --github --out .gate/decision.json
+      - name: Save parse cache
+        if: hashFiles('.gate/parse-cache.json') != ''
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: .gate/parse-cache.json
+          key: gate-parse-v1-${{ hashFiles('.gate/parse-cache.json') }}
       - uses: actions/upload-artifact@v4
         with:
           name: gate-decision
@@ -138,6 +151,9 @@ jobs:
       - name: Record passes
         if: needs.plan.result == 'success'
         run: gate verify --artifacts .gate/artifacts --head "$GATE_HEAD" --write-ledger --summary --no-fail
+      - name: Compact the ledger
+        if: needs.plan.result == 'success'
+        run: gate ledger compact --max-age-days 30
       - uses: actions/cache/save@v4
         if: needs.plan.result == 'success'
         with:

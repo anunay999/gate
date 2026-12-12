@@ -19,7 +19,7 @@ curl -fsSL https://raw.githubusercontent.com/anunay999/gate/main/install.sh | sh
 ![Rust](https://img.shields.io/badge/built_with-Rust-orange.svg)
 ![GitHub Actions](https://img.shields.io/badge/runs_on-GitHub_Actions-2088FF.svg)
 
-[Quickstart](#-try-it-in-60-seconds) · [How it works](#-how-it-decides) · [Prove it](#-prove-it-on-your-own-history) · [For agents](#-built-for-coding-agents) · [Why gate](#why-not-the-tools-you-already-have)
+[Quickstart](#-try-it-in-60-seconds) · [How it works](#-how-it-decides) · [Prove it](#-prove-it-on-your-own-history) · [Adopt](docs/ADOPTION.md) · [For agents](#-built-for-coding-agents) · [Why gate](#why-not-the-tools-you-already-have)
 
 </div>
 
@@ -127,9 +127,14 @@ gate hook      # optional: pre-push hook that runs the local stage
 
 `gate init` derives checks from each project's scripts (`lint`, `typecheck`,
 `fmt:check` → `local`; `test` → `push`; `build`, `test:integration`,
-`test:e2e` → `ready`) and from Ruff and pytest for Python. Commit the config,
-the workflow and `.gate/`. The generated workflow runs next to your existing CI
-until you trust it.
+`test:e2e` → `ready`) and from Ruff/pytest (Python), Cargo (Rust), and Go.
+Commit the config, the workflow and `.gate/`. The generated workflow runs next
+to your existing CI until you trust it.
+
+For the full production checklist (branch protection, `CODEOWNERS`, JUnit &
+`GATE_FILES` instrumentation, phased rollout, parallel agent worktrees, weekly
+self-maintaining CI, and emergency kill-switch runbook), see
+[`docs/ADOPTION.md`](docs/ADOPTION.md).
 
 In GitHub Actions:
 
@@ -323,14 +328,16 @@ repo is tiny: treat it as a floor, not a promise.
 | Command | What it does |
 | --- | --- |
 | `gate decide [--explain C] [--json] [--out F]` | Decide; `--out` writes the record, `--replay <record>` recomputes one byte for byte |
-| `gate check --changed [--dry-run]` | Run locally what CI will run, uncommitted changes included |
-| `gate map <check>` | What a mapped suite's tests import, and what the map could not resolve |
-| `gate generate [--check]` | Write the workflow from the config, or fail on drift |
+| `gate check --changed [--dry-run] [-j N]` | Run locally what CI will run, uncommitted changes included |
+| `gate map <check>` / `gate trace <check>` | Inspect a mapped suite's import graph, or trace runtime file reads to suggest `reads` |
+| `gate prove <check> --mutate 20` | Active deterministic mutation testing to prove zero selection escapes |
+| `gate generate [--check] [--maintain]` | Write `.github/workflows/gate.yml` (and weekly `gate-maintain.yml`), or fail on drift |
 | `gate fetch` / `replay` / `records` / `cost` | Pull Actions history, re-decide it, verify records, attribute runner cost |
-| `gate score` | Score a replay against targets, or `--compare` two replays to see what a change moved ([docs/BENCH.md](docs/BENCH.md)) |
-| `gate learn [--apply]` | Promote, demote, refresh estimates from a replay report |
-| `gate diagnose [--json]` | Broken, flaky, slow, imprecise and structural findings with a fix each |
-| `gate init [--update]` / `gate guide` | Derive the config; print the agent guide |
+| `gate score` / `gate train [--window-days 30]` | Score a replay against targets, or train the 30-day adaptive ranking model |
+| `gate learn [--policy risk-budget] [--apply]` | Promote, demote, refresh estimates from a replay report |
+| `gate shard advise [--apply]` | Propose and apply right-sized shard counts from observed timings |
+| `gate diagnose [--fail-on structure] [--json]` | Broken, flaky, slow, imprecise and structural findings (incl. dead globs) with fixes |
+| `gate init [--update]` / `gate hook [--claude]` / `gate guide` | Derive config; install git/Claude Code hooks; print agent guide |
 
 </details>
 

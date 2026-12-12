@@ -535,7 +535,8 @@ pub fn run(repo_dir: &Path, cfg: &Config, runs: &[Run], jobs: &[Job], opts: &Opt
     let todo: Vec<&Unit> = units.iter().zip(&decided).filter(|(_, d)| **d).map(|(u, _)| u).collect();
     let threads = opts.threads.max(1).min(todo.len().max(1));
     let want_meta = opts.export_rows.is_some() || cfg.model.is_some();
-    let shared_cache = crate::imports::SharedParseCache::new();
+    let cache_path = repo.dir().join(".gate/parse-cache.json");
+    let shared_cache = crate::imports::SharedParseCache::open_shared(&repo, &cache_path);
     let next_idx = std::sync::atomic::AtomicUsize::new(0);
     let slots: std::sync::Mutex<Vec<Option<(Facts, u64, Meta)>>> = std::sync::Mutex::new(vec![None; todo.len()]);
     std::thread::scope(|s| {
@@ -585,6 +586,7 @@ pub fn run(repo_dir: &Path, cfg: &Config, runs: &[Run], jobs: &[Job], opts: &Opt
             h.join().expect("worker finishes");
         }
     });
+    let _ = shared_cache.save_shared(&repo, &cache_path);
     let mut computed = slots.into_inner().unwrap().into_iter();
     let facts: Vec<Option<(Facts, u64, Meta)>> = decided.iter().map(|d| if *d { computed.next().flatten() } else { None }).collect();
 

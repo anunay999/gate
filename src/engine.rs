@@ -20,6 +20,19 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
+/// Root toolchain pin files whose whole-blob OID is automatically folded into
+/// every check's content hash without extra git subprocesses.
+pub const TOOLCHAIN_PIN_FILES: [&str; 8] = [
+    ".nvmrc",
+    ".node-version",
+    ".python-version",
+    "rust-toolchain.toml",
+    "rust-toolchain",
+    ".tool-versions",
+    "mise.toml",
+    ".mise.toml",
+];
+
 /// Setup files a test runner loads without any test importing them.
 pub(crate) const IMPLICIT_ENTRYPOINTS: [&str; 11] = [
     "**/jest.config.*",
@@ -80,6 +93,7 @@ struct CompiledMapped {
 struct Compiled {
     policy_hash: String,
     global: GlobSet,
+    env_files: GlobSet,
     rules: Vec<(GlobSet, Vec<String>, String)>,
     inert_rules: Vec<usize>,
     databases: BTreeMap<String, GlobSet>,
@@ -130,6 +144,7 @@ impl Compiled {
         Ok(Compiled {
             policy_hash: cfg.policy_hash(),
             global: globset(&cfg.global_invalidators)?,
+            env_files: globset(&cfg.env_files)?,
             rules,
             inert_rules,
             databases,
@@ -143,6 +158,7 @@ impl Compiled {
     fn is_inert(&self, path: &str) -> bool {
         (path.starts_with(".gate/") || self.inert_rules.iter().any(|&i| self.rules[i].0.is_match(path)))
             && !self.global.is_match(path)
+            && !self.env_files.is_match(path)
     }
 }
 
@@ -156,6 +172,9 @@ pub struct Engine {
     pub skip_unaffected_hashes: bool,
     compiled: Option<Arc<Compiled>>,
     last_tree: Option<Tree>,
+    /// Cache for directive-extracted toolchain files (`go.mod`, `go.work`, `Dockerfile`),
+    /// keyed by `(kind, blob_oid)`.
+    toolchain_cache: HashMap<(String, String), String>,
 }
 
 impl Default for Engine {
@@ -173,6 +192,7 @@ impl Engine {
             skip_unaffected_hashes: false,
             compiled: None,
             last_tree: None,
+            toolchain_cache: HashMap::new(),
         }
     }
 
@@ -184,6 +204,7 @@ impl Engine {
             skip_unaffected_hashes: false,
             compiled: None,
             last_tree: None,
+            toolchain_cache: HashMap::new(),
         }
     }
 
@@ -260,7 +281,7 @@ impl Engine {
             }
             for (path, exists) in paths {
                 let mut claimed = false;
-                if c.global.is_match(&path) {
+                if c.global.is_match(&path) || c.env_files.is_match(&path) {
                     global.push(path.clone());
                     claimed = true;
                 }
@@ -286,8 +307,9 @@ impl Engine {
         }
         unclaimed_changed.retain(|p| !c.is_inert(p));
 
-        // Single tree pass to classify inert paths, global invalidators, ALL rules,
-        // ALL databases, and check-declared inputs (zero duplicate GlobSet passes!).
+        // Single tree pass to classify inert paths, global invalidators, env_files,
+        // ALL rules, ALL databases, and check-declared inputs (zero duplicate GlobSet passes!).
+        let has_any_env_files = !cfg.env_files.is_empty();
         let has_any_non_inert_rule = c.rules.iter().any(|(_, run, _)| !run.iter().all(|r| r == "none"));
         let has_any_db = !c.databases.is_empty();
         let has_any_inputs = cfg.checks.values().any(|ch| !ch.inputs.is_empty());
@@ -295,6 +317,7 @@ impl Engine {
         let mut inert_paths: std::collections::HashSet<&str> = std::collections::HashSet::new();
         let mut claimed_glob: std::collections::HashSet<&str> = std::collections::HashSet::new();
         let mut shared: Vec<(&String, &String)> = Vec::new();
+        let mut matched_env_files: Vec<(&String, &String)> = Vec::new();
         let mut all_rule_files: Vec<(&String, &String)> = Vec::new();
         let mut check_rule_files: HashMap<&str, Vec<(&String, &String)>> = HashMap::new();
         let mut db_files: HashMap<&str, Vec<(&String, &String)>> = HashMap::new();
@@ -318,11 +341,16 @@ impl Engine {
             .collect();
 
         for (path, oid) in &tree.files {
+            let is_env = has_any_env_files && c.env_files.is_match(path);
+            if is_env {
+                matched_env_files.push((path, oid));
+                claimed_glob.insert(path.as_str());
+            }
             let is_global = c.global.is_match(path);
             if is_global {
                 shared.push((path, oid));
                 claimed_glob.insert(path.as_str());
-            } else if path.starts_with(".gate/") || c.inert_rules.iter().any(|&i| c.rules[i].0.is_match(path)) {
+            } else if !is_env && (path.starts_with(".gate/") || c.inert_rules.iter().any(|&i| c.rules[i].0.is_match(path))) {
                 inert_paths.insert(path.as_str());
             }
             if has_any_non_inert_rule {
@@ -391,6 +419,14 @@ impl Engine {
             .map(|(&db, list)| (db, digest_entries(list)))
             .collect();
 
+        // Per-tree toolchain & environment fingerprint (zero extra git subprocesses).
+        let tc = self.toolchain_fingerprint(repo, tree, &matched_env_files);
+        let tree_env_prefix = if tc.is_empty() {
+            c.env_hash_prefix.clone()
+        } else {
+            format!("{}|tc={tc}", c.env_hash_prefix)
+        };
+
         // Lazily load base tree only if at least one check enables `semantic_hash`.
         let any_semantic = cfg.checks.values().any(|ch| ch.semantic_hash);
         let base_tree = if any_semantic && !changed.is_empty() {
@@ -411,6 +447,7 @@ impl Engine {
                 id,
                 check,
                 diff_base,
+                &tree_env_prefix,
                 &global,
                 &unclaimed_changed,
                 &rule_hits,
@@ -437,6 +474,77 @@ impl Engine {
         })
     }
 
+    fn toolchain_fingerprint(
+        &mut self,
+        repo: &Repo,
+        tree: &Tree,
+        matched_env_files: &[(&String, &String)],
+    ) -> String {
+        let mut entries: Vec<(String, String)> = Vec::new();
+
+        // Whole-blob OID pins (zero blob reads, zero git subprocesses).
+        for &pin in &TOOLCHAIN_PIN_FILES {
+            if let Some(oid) = tree.files.get(pin) {
+                entries.push((format!("pin:{pin}"), oid.clone()));
+            }
+        }
+
+        // Directive-extracted pins (cached by `(kind, blob_oid)`).
+        for path in ["go.mod", "go.work"] {
+            if let Some(oid) = tree.files.get(path) {
+                let val = self.cached_toolchain_extract(repo, tree, path, oid, extract_go_toolchain);
+                if !val.is_empty() {
+                    entries.push((format!("dir:{path}"), val));
+                }
+            }
+        }
+        if let Some(oid) = tree.files.get("Dockerfile") {
+            let val = self.cached_toolchain_extract(repo, tree, "Dockerfile", oid, extract_dockerfile_from);
+            if !val.is_empty() {
+                entries.push(("dir:Dockerfile".to_string(), val));
+            }
+        }
+
+        // Explicit `cfg.env_files` globs collected in the single tree pass.
+        for &(path, oid) in matched_env_files {
+            entries.push((format!("env:{path}"), oid.clone()));
+        }
+
+        if entries.is_empty() {
+            return String::new();
+        }
+
+        entries.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        let mut h = Sha256::new();
+        for (k, v) in &entries {
+            h.update(k.as_bytes());
+            h.update([0]);
+            h.update(v.as_bytes());
+            h.update(b"\n");
+        }
+        format!("sha256:{:x}", h.finalize())
+    }
+
+    fn cached_toolchain_extract(
+        &mut self,
+        repo: &Repo,
+        tree: &Tree,
+        kind: &str,
+        oid: &str,
+        extract: fn(&str) -> String,
+    ) -> String {
+        let key = (kind.to_string(), oid.to_string());
+        if let Some(cached) = self.toolchain_cache.get(&key) {
+            return cached.clone();
+        }
+        let val = match repo.blob_in(tree, oid) {
+            Ok(bytes) => extract(&String::from_utf8_lossy(&bytes)),
+            Err(_) => String::new(),
+        };
+        self.toolchain_cache.insert(key, val.clone());
+        val
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn check_facts(
         &mut self,
@@ -449,6 +557,7 @@ impl Engine {
         id: &str,
         check: &Check,
         diff_base: &str,
+        tree_env_prefix: &str,
         global: &[String],
         unclaimed_changed: &[String],
         rule_hits: &[(usize, String)],
@@ -838,12 +947,11 @@ impl Engine {
         let mut h = Sha256::new();
         h.update(
             format!(
-                "{}\n{id}\n{}\nrunner={}\nneeds={:?}\nenv={}\n",
+                "{}\n{id}\n{}\nrunner={}\nneeds={:?}\nenv={tree_env_prefix}\n",
                 crate::config::ENGINE,
                 check.command,
                 check.runner,
                 check.needs,
-                c.env_hash_prefix
             )
             .as_bytes(),
         );
@@ -1221,3 +1329,125 @@ fn estimate(cfg: &Config, run: &[RunItem]) -> Estimate {
     }
     Estimate { runner_minutes: billed.div_ceil(60), wall_seconds: wall, usd: (usd * 1000.0).round() / 1000.0 }
 }
+
+/// Extract Go toolchain directives (`go ...` and `toolchain ...`) from a root
+/// `go.mod` or `go.work` file, stripping comments and normalizing whitespace.
+/// Dependency (`require`/`replace`/`use`) edits do not change the output.
+pub fn extract_go_toolchain(text: &str) -> String {
+    let mut out = Vec::new();
+    for raw in text.lines() {
+        let no_comment = raw.split("//").next().unwrap_or(raw).trim();
+        if no_comment.is_empty() {
+            continue;
+        }
+        let mut parts = no_comment.split_whitespace();
+        let Some(kw) = parts.next() else { continue };
+        if kw == "go" || kw == "toolchain" {
+            let rest: Vec<&str> = parts.collect();
+            if !rest.is_empty() {
+                out.push(format!("{kw} {}", rest.join(" ")));
+            }
+        }
+    }
+    out.join(";")
+}
+
+/// Extract `FROM` directives (case-insensitively) from a root `Dockerfile`,
+/// stripping comments and normalizing whitespace. Edits to `RUN`/`COPY` or
+/// comments do not change the output.
+pub fn extract_dockerfile_from(text: &str) -> String {
+    let mut out = Vec::new();
+    for raw in text.lines() {
+        let no_comment = raw.split('#').next().unwrap_or(raw).trim();
+        if no_comment.is_empty() {
+            continue;
+        }
+        let mut parts = no_comment.split_whitespace();
+        let Some(kw) = parts.next() else { continue };
+        if kw.eq_ignore_ascii_case("FROM") {
+            let rest: Vec<&str> = parts.collect();
+            if !rest.is_empty() {
+                out.push(format!("FROM {}", rest.join(" ")));
+            }
+        }
+    }
+    out.join(";")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_go_toolchain_catches_go_and_toolchain_ignores_deps_and_comments() {
+        let base = r#"
+module example.com/app
+
+// go 1.20
+go 1.22 // minimum version
+
+toolchain   go1.22.5 // pinned
+
+require (
+    github.com/pkg/errors v0.9.1
+    go.uber.org/zap v1.27.0
+)
+"#;
+        let dep_changed = r#"
+module example.com/app
+
+// updated comment about go 1.24
+go   1.22
+
+toolchain go1.22.5
+
+require (
+    github.com/pkg/errors v0.9.2
+    github.com/stretchr/testify v1.9.0
+)
+"#;
+        let go_bumped = base.replace("go 1.22", "go 1.23");
+        let toolchain_bumped = base.replace("go1.22.5", "go1.22.6");
+
+        assert_eq!(extract_go_toolchain(base), "go 1.22;toolchain go1.22.5");
+        assert_eq!(extract_go_toolchain(base), extract_go_toolchain(dep_changed));
+        assert_ne!(extract_go_toolchain(base), extract_go_toolchain(&go_bumped));
+        assert_ne!(extract_go_toolchain(base), extract_go_toolchain(&toolchain_bumped));
+        assert_eq!(extract_go_toolchain("module example.com/only\nrequire foo v1.0.0\n"), "");
+    }
+
+    #[test]
+    fn extract_dockerfile_from_catches_from_ignores_run_copy_and_comments() {
+        let base = r#"
+# FROM node:18-alpine
+FROM node:20-alpine AS builder
+WORKDIR /app
+COPY package.json .
+RUN npm ci
+
+from   debian:bookworm-slim   AS   runtime # runtime image
+COPY --from=builder /app/dist /app/dist
+RUN echo "hello"
+"#;
+        let body_changed = r#"
+# another comment
+FROM   node:20-alpine   AS   builder
+WORKDIR /srv
+COPY . .
+RUN npm ci && npm run build
+
+FROM debian:bookworm-slim AS runtime
+RUN echo "changed"
+"#;
+        let base_bumped = base.replace("node:20-alpine", "node:22-alpine");
+
+        assert_eq!(
+            extract_dockerfile_from(base),
+            "FROM node:20-alpine AS builder;FROM debian:bookworm-slim AS runtime"
+        );
+        assert_eq!(extract_dockerfile_from(base), extract_dockerfile_from(body_changed));
+        assert_ne!(extract_dockerfile_from(base), extract_dockerfile_from(&base_bumped));
+        assert_eq!(extract_dockerfile_from("# comment only\nRUN echo hi\nCOPY a b\n"), "");
+    }
+}
+

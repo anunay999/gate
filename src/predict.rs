@@ -530,7 +530,7 @@ fn log2_1p(x: f64) -> f64 {
 
 /// exp(x) from additions and multiplications only (range reduction plus a
 /// Taylor series), so a score never depends on the platform's libm.
-fn det_exp(x: f64) -> f64 {
+pub fn det_exp(x: f64) -> f64 {
     let x = x.clamp(-40.0, 40.0);
     // e^x = (e^(x/2^k))^(2^k)
     let k = 8;
@@ -916,6 +916,10 @@ pub struct TrainInfo {
     pub from: i64,
     pub to: i64,
     pub params: Option<Params>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_days: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub half_life_days: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

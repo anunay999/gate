@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 use std::fmt::Write;
 
 pub const WORKFLOW_PATH: &str = ".github/workflows/gate.yml";
+pub const MAINTAIN_WORKFLOW_PATH: &str = ".github/workflows/gate-maintain.yml";
 
 pub fn profile_slug(needs: &[String]) -> String {
     let mut n: Vec<String> = needs.to_vec();
@@ -52,26 +53,23 @@ fn scalar(v: &serde_json::Value) -> String {
     }
 }
 
-/// The jobs every run of the workflow bills whatever the decision: `plan` and `gate`.
-pub const FIXED_JOBS: usize = 2;
-
-pub fn workflow(cfg: &Config) -> String {
-    let profiles: BTreeSet<Vec<String>> = cfg.needs_profiles();
-    let slugs: Vec<String> = profiles.iter().map(|p| profile_slug(p)).collect();
-    let small = cfg
-        .runners
+fn small_runner(cfg: &Config) -> String {
+    cfg.runners
         .values()
         .min_by(|a, b| a.vcpu.cmp(&b.vcpu).then(a.label.cmp(&b.label)))
         .map(|r| r.label.clone())
-        .unwrap_or_else(|| "ubuntu-latest".into());
-    let mut branches = vec![cfg.default_branch.clone()];
-    branches.extend(cfg.release_branches.iter().cloned());
-    let install_step = match cfg.install.strip_prefix("uses ") {
+        .unwrap_or_else(|| "ubuntu-latest".into())
+}
+
+fn install_step(cfg: &Config) -> String {
+    match cfg.install.strip_prefix("uses ") {
         Some(action) => format!("      - name: Install gate\n        uses: {action}"),
         None => format!("      - name: Install gate\n        run: {}", cfg.install),
-    };
-    let install = &install_step;
-    let restore_ledger = match cfg.ledger_backend {
+    }
+}
+
+fn restore_ledger_step(cfg: &Config) -> &'static str {
+    match cfg.ledger_backend {
         LedgerBackend::Cache => r#"      - name: Restore the ledger
         uses: actions/cache/restore@v4
         with:
@@ -80,7 +78,21 @@ pub fn workflow(cfg: &Config) -> String {
           restore-keys: gate-ledger-"#,
         LedgerBackend::GitRef => r#"      - name: Restore the ledger
         run: gate ledger sync-ref --pull"#,
-    };
+    }
+}
+
+/// The jobs every run of the workflow bills whatever the decision: `plan` and `gate`.
+pub const FIXED_JOBS: usize = 2;
+
+pub fn workflow(cfg: &Config) -> String {
+    let profiles: BTreeSet<Vec<String>> = cfg.needs_profiles();
+    let slugs: Vec<String> = profiles.iter().map(|p| profile_slug(p)).collect();
+    let small = small_runner(cfg);
+    let mut branches = vec![cfg.default_branch.clone()];
+    branches.extend(cfg.release_branches.iter().cloned());
+    let install_step_str = install_step(cfg);
+    let install = &install_step_str;
+    let restore_ledger = restore_ledger_step(cfg);
     let save_ledger = match cfg.ledger_backend {
         LedgerBackend::Cache => r#"      - uses: actions/cache/save@v4
         if: needs.plan.result == 'success'
@@ -95,6 +107,7 @@ pub fn workflow(cfg: &Config) -> String {
         LedgerBackend::Cache => "read",
         LedgerBackend::GitRef => "write",
     };
+    let ttl = cfg.maintain.as_ref().map(|m| m.window_days).unwrap_or(30);
     let decide_cmd = if cfg.base_config {
         "gate decide --tier auto --base-config --github --out .gate/decision.json"
     } else {
@@ -152,9 +165,22 @@ jobs:
       - name: Fail when this workflow drifted from ci.config.json
         run: gate generate --check
 {restore_ledger}
+      - name: Restore parse cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .gate/parse-cache.json
+          key: gate-parse-v1-${{{{ github.sha }}}}
+          restore-keys: gate-parse-v1-
       - name: Decide
         id: decide
         run: {decide_cmd}
+      - name: Save parse cache
+        if: hashFiles('.gate/parse-cache.json') != ''
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: .gate/parse-cache.json
+          key: gate-parse-v1-${{{{ hashFiles('.gate/parse-cache.json') }}}}
       - uses: actions/upload-artifact@v4
         with:
           name: gate-decision
@@ -277,6 +303,9 @@ jobs:
       - name: Record passes
         if: needs.plan.result == 'success'
         run: gate verify --artifacts .gate/artifacts --head "$GATE_HEAD" --write-ledger --summary --no-fail
+      - name: Compact the ledger
+        if: needs.plan.result == 'success'
+        run: gate ledger compact --max-age-days {ttl}
 {save_ledger}
       - name: Verify and post the required statuses
         env:
@@ -305,6 +334,152 @@ jobs:
     y
 }
 
+pub fn maintain_workflow(cfg: &Config) -> String {
+    let m = cfg.maintain.clone().unwrap_or_default();
+    let small = small_runner(cfg);
+    let install = install_step(cfg);
+    let restore_ledger = restore_ledger_step(cfg);
+    let save_ledger = match cfg.ledger_backend {
+        LedgerBackend::Cache => r#"      - name: Save the ledger
+        if: hashFiles('.gate/ledger.jsonl') != ''
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: .gate/ledger.jsonl
+          key: gate-ledger-${{ github.run_id }}"#,
+        LedgerBackend::GitRef => r#"      - name: Sync ledger to git ref
+        run: gate ledger sync-ref --push"#,
+    };
+    let schedule_quoted = scalar(&serde_json::Value::String(m.schedule.clone()));
+    let workflow_quoted = scalar(&serde_json::Value::String(m.workflow.clone()));
+    let branch_quoted = scalar(&serde_json::Value::String(m.branch.clone()));
+    let default_branch = &cfg.default_branch;
+    let default_branch_quoted = scalar(&serde_json::Value::String(cfg.default_branch.clone()));
+    let window_days = m.window_days;
+    let max_escapes = m.max_escapes_per_year;
+    let generate_cmd = if cfg.maintain.as_ref().is_some_and(|mc| mc.enabled) {
+        "gate generate"
+    } else {
+        "gate generate --maintain"
+    };
+
+    let mut y = String::new();
+    let _ = write!(
+        y,
+        r#"# Generated by `gate generate` from ci.config.json. Do not edit.
+# `gate generate --check` fails CI when this file drifts from the config.
+name: gate-maintain
+
+on:
+  schedule:
+    - cron: {schedule_quoted}
+  workflow_dispatch: {{}}
+
+concurrency:
+  group: gate-maintain
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: read
+
+jobs:
+  maintain:
+    name: maintain
+    runs-on: {small}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: {default_branch}
+          fetch-depth: 0
+          token: ${{{{ secrets.GATE_MAINTAIN_TOKEN || github.token }}}}
+{install}
+      - name: Discover new packages and scripts
+        run: gate init --update
+      - name: Fetch recent CI history
+        env:
+          GH_TOKEN: ${{{{ secrets.GATE_MAINTAIN_TOKEN || github.token }}}}
+        run: |
+          SINCE=$(date -u -d "{window_days} days ago" +%Y-%m-%d)
+          gate fetch --github-repo "$GITHUB_REPOSITORY" --workflow {workflow_quoted} --since "$SINCE" --out .gate/history
+      - name: Replay, learn, and train
+        run: |
+          if [ -s .gate/history/runs.jsonl ]; then
+            gate replay --history .gate/history --workflow {workflow_quoted} --out .gate/replay.md --export-rows .gate/rows.jsonl
+            gate learn --report .gate/replay.json --policy risk-budget --max-escapes-per-year {max_escapes} --apply --out .gate/learn.md
+            gate train --rows .gate/rows.jsonl --window-days {window_days} --out .gate/model.json --report .gate/train.md || true
+          fi
+"#
+    );
+
+    if !m.prove_checks.is_empty() {
+        let _ = writeln!(y, "      - name: Prove selection soundness");
+        let _ = writeln!(y, "        run: |");
+        for check in &m.prove_checks {
+            let check_quoted = scalar(&serde_json::Value::String(check.clone()));
+            let _ = writeln!(y, "          gate prove {check_quoted} --mutate {}", m.prove_mutants);
+        }
+    }
+
+    let _ = write!(
+        y,
+        r###"{restore_ledger}
+      - name: Compact the ledger
+        run: gate ledger compact --max-age-days {window_days}
+{save_ledger}
+      - name: Regenerate workflows
+        run: {generate_cmd}
+      - name: Diagnose configuration
+        run: |
+          mkdir -p .gate
+          if [ -f .gate/replay.json ]; then
+            gate diagnose --report .gate/replay.json > .gate/diagnose.txt || true
+          else
+            gate diagnose > .gate/diagnose.txt || true
+          fi
+      - name: Open or update maintenance PR
+        env:
+          GH_TOKEN: ${{{{ secrets.GATE_MAINTAIN_TOKEN || github.token }}}}
+        run: |
+          if [ -n "$(git status --porcelain ci.config.json .github/workflows/ .gate/history.json .gate/journal.jsonl .gate/model.json)" ]; then
+            git config user.name "gate[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git checkout -B {branch_quoted}
+            for p in ci.config.json .github/workflows/ .gate/history.json .gate/journal.jsonl .gate/model.json; do
+              [ -e "$p" ] && git add -- "$p"
+            done
+            if ! git diff --cached --quiet; then
+              git commit -m "chore(gate): maintain CI config, workflows, and model"
+              git push --force-with-lease origin {branch_quoted}
+              (
+                echo "## Gate self-maintenance update"
+                echo ""
+                echo 'Automated refresh of `ci.config.json`, generated workflows, and `.gate/` model state over the last {window_days} days.'
+                for f in .gate/learn.md .gate/train.md .gate/diagnose.txt; do
+                  if [ -s "$f" ]; then
+                    echo ""
+                    echo "<details><summary>$f</summary>"
+                    echo ""
+                    head -c 16000 "$f"
+                    echo ""
+                    echo "</details>"
+                  fi
+                done
+              ) > .gate/maintain-pr.md
+              existing=$(gh pr list --head {branch_quoted} --base {default_branch_quoted} --state open --json number --jq '.[0].number // empty')
+              if [ -n "$existing" ]; then
+                gh pr edit "$existing" --title "chore(gate): maintain CI config and model" --body-file .gate/maintain-pr.md
+              else
+                gh pr create --base {default_branch_quoted} --head {branch_quoted} --title "chore(gate): maintain CI config and model" --body-file .gate/maintain-pr.md
+              fi
+            fi
+          fi
+"###
+    );
+    y
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -327,6 +502,7 @@ mod tests {
         assert!(y.contains("sparse-checkout:") && y.contains("sparse-checkout-cone-mode: false"), "{y}");
         assert!(y.contains("--batch") && y.contains("--summary"), "{y}");
         assert!(y.contains("Resource not accessible by integration"), "{y}");
+        assert!(y.contains("3) state=pending"), "{y}");
     }
 
     #[test]
@@ -341,8 +517,8 @@ mod tests {
         assert!(y.contains("gate ledger sync-ref --pull"), "{y}");
         assert!(y.contains("gate ledger sync-ref --push"), "{y}");
         assert!(y.contains("contents: write"), "{y}");
-        assert!(!y.contains("actions/cache/restore"), "{y}");
-        assert!(!y.contains("actions/cache/save"), "{y}");
+        assert!(!y.contains("gate-ledger-"), "{y}");
+        assert!(y.contains("gate-parse-v1-"), "{y}");
     }
 
     #[test]
@@ -355,5 +531,109 @@ mod tests {
         let y = workflow(&cfg);
         assert!(!y.contains("sparse-checkout:"), "{y}");
         assert!(y.contains("run: cargo build --release --locked"), "{y}");
+    }
+
+    #[test]
+    fn workflow_emits_parse_cache_and_ledger_compaction() {
+        let cfg = Config::parse(
+            r#"{"schema": 1, "checks": {"web:test": {"project": "web", "command": "true"}}}"#,
+        )
+        .unwrap();
+        let y = workflow(&cfg);
+        let restore_idx = y.find("name: Restore parse cache").expect("restore parse cache step");
+        let decide_idx = y.find("name: Decide").expect("decide step");
+        let save_idx = y.find("name: Save parse cache").expect("save parse cache step");
+        assert!(restore_idx < decide_idx && decide_idx < save_idx, "{y}");
+        assert!(y.contains("path: .gate/parse-cache.json"), "{y}");
+        assert!(y.contains("key: gate-parse-v1-${{ github.sha }}"), "{y}");
+        assert!(y.contains("restore-keys: gate-parse-v1-"), "{y}");
+        assert!(y.contains("if: hashFiles('.gate/parse-cache.json') != ''"), "{y}");
+        assert!(y.contains("continue-on-error: true"), "{y}");
+        assert!(y.contains("key: gate-parse-v1-${{ hashFiles('.gate/parse-cache.json') }}"), "{y}");
+
+        let record_idx = y.find("name: Record passes").expect("record passes step");
+        let compact_idx = y.find("name: Compact the ledger").expect("compact ledger step");
+        let save_ledger_idx = y.find("key: gate-ledger-${{ github.run_id }}\n      - name: Verify").expect("save ledger before verify");
+        assert!(record_idx < compact_idx && compact_idx < save_ledger_idx, "{y}");
+        assert!(y.contains("run: gate ledger compact --max-age-days 30"), "{y}");
+
+        let cfg_custom = Config::parse(
+            r#"{"schema": 1, "maintain": {"windowDays": 14}, "checks": {"web:test": {"project": "web", "command": "true"}}}"#,
+        )
+        .unwrap();
+        let y_custom = workflow(&cfg_custom);
+        assert!(y_custom.contains("run: gate ledger compact --max-age-days 14"), "{y_custom}");
+    }
+
+    #[test]
+    fn maintain_workflow_emits_defaults_and_custom_config() {
+        assert_eq!(MAINTAIN_WORKFLOW_PATH, ".github/workflows/gate-maintain.yml");
+        let cfg = Config::parse(
+            r#"{"schema": 1, "checks": {"web:test": {"project": "web", "command": "true"}}}"#,
+        )
+        .unwrap();
+        let y = maintain_workflow(&cfg);
+        assert!(y.contains(r#"cron: "0 6 * * 1""#), "{y}");
+        assert!(y.contains("workflow_dispatch: {}"), "{y}");
+        assert!(y.contains("group: gate-maintain"), "{y}");
+        assert!(y.contains("cancel-in-progress: false"), "{y}");
+        assert!(y.contains("contents: write") && y.contains("pull-requests: write") && y.contains("actions: read"), "{y}");
+        assert!(y.contains("ref: main") && y.contains("fetch-depth: 0"), "{y}");
+        assert!(y.contains("gate init --update"), "{y}");
+        assert!(y.contains(r#"SINCE=$(date -u -d "30 days ago" +%Y-%m-%d)"#), "{y}");
+        assert!(y.contains(r#"gate fetch --github-repo "$GITHUB_REPOSITORY" --workflow "gate" --since "$SINCE" --out .gate/history"#), "{y}");
+        assert!(y.contains("if [ -s .gate/history/runs.jsonl ]; then"), "{y}");
+        assert!(y.contains(r#"gate replay --history .gate/history --workflow "gate" --out .gate/replay.md --export-rows .gate/rows.jsonl"#), "{y}");
+        assert!(y.contains("gate learn --report .gate/replay.json --policy risk-budget --max-escapes-per-year 0.5 --apply --out .gate/learn.md"), "{y}");
+        assert!(y.contains("gate train --rows .gate/rows.jsonl --window-days 30 --out .gate/model.json --report .gate/train.md || true"), "{y}");
+        assert!(!y.contains("gate prove"), "{y}");
+        assert!(y.contains("actions/cache/restore@v4") && y.contains("actions/cache/save@v4"), "{y}");
+        assert!(y.contains("gate ledger compact --max-age-days 30"), "{y}");
+        assert!(y.contains("run: gate generate --maintain"), "{y}");
+        assert!(y.contains("gate diagnose --report .gate/replay.json > .gate/diagnose.txt || true"), "{y}");
+        assert!(y.contains("git status --porcelain ci.config.json .github/workflows/ .gate/history.json .gate/journal.jsonl .gate/model.json"), "{y}");
+        assert!(y.contains(r#"git checkout -B "gate/maintain""#), "{y}");
+        assert!(y.contains(r#"git push --force-with-lease origin "gate/maintain""#), "{y}");
+        assert!(y.contains("gh pr create") && y.contains("gh pr edit"), "{y}");
+        assert!(y.contains("GH_TOKEN: ${{ secrets.GATE_MAINTAIN_TOKEN || github.token }}"), "{y}");
+
+        let cfg_enabled = Config::parse(
+            r#"{
+                "schema": 1,
+                "defaultBranch": "trunk",
+                "ledgerBackend": "git-ref",
+                "runners": {"small": {"label": "ubuntu-24.04", "vcpu": 2, "usdPerMinute": 0.008}},
+                "maintain": {
+                    "enabled": true,
+                    "schedule": "0 3 * * 0",
+                    "windowDays": 21,
+                    "workflow": "CI",
+                    "proveChecks": ["api:test", "web:test"],
+                    "proveMutants": 15,
+                    "maxEscapesPerYear": 0.25,
+                    "branch": "ci/auto-maintain"
+                },
+                "checks": {"api:test": {"project": "api", "command": "true"}, "web:test": {"project": "web", "command": "true"}}
+            }"#,
+        )
+        .unwrap();
+        let y2 = maintain_workflow(&cfg_enabled);
+        assert!(y2.contains("runs-on: ubuntu-24.04"), "{y2}");
+        assert!(y2.contains("ref: trunk"), "{y2}");
+        assert!(y2.contains(r#"cron: "0 3 * * 0""#), "{y2}");
+        assert!(y2.contains(r#"SINCE=$(date -u -d "21 days ago" +%Y-%m-%d)"#), "{y2}");
+        assert!(y2.contains(r#"--workflow "CI""#), "{y2}");
+        assert!(y2.contains("--max-escapes-per-year 0.25"), "{y2}");
+        assert!(y2.contains("--window-days 21"), "{y2}");
+        assert!(y2.contains(r#"gate prove "api:test" --mutate 15"#), "{y2}");
+        assert!(y2.contains(r#"gate prove "web:test" --mutate 15"#), "{y2}");
+        assert!(y2.contains("gate ledger sync-ref --pull"), "{y2}");
+        assert!(y2.contains("gate ledger sync-ref --push"), "{y2}");
+        assert!(!y2.contains("actions/cache/restore"), "{y2}");
+        assert!(!y2.contains("actions/cache/save"), "{y2}");
+        assert!(y2.contains("run: gate generate\n"), "{y2}");
+        assert!(!y2.contains("run: gate generate --maintain"), "{y2}");
+        assert!(y2.contains(r#"git checkout -B "ci/auto-maintain""#), "{y2}");
+        assert!(y2.contains(r#"git push --force-with-lease origin "ci/auto-maintain""#), "{y2}");
     }
 }
