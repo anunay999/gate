@@ -1,6 +1,6 @@
 [package]
 name = "gate"
-version = "0.1.0"
+version = "0.5.0"
 edition = "2021"
 description = "Half the CI, zero missed failures: runs only the checks your diff can break, and proves it on your CI history."
 license = "Apache-2.0"
