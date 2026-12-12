@@ -30,6 +30,7 @@ use config::{Config, Tier};
 use record::{Hist, Lookup, Record};
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
 
 /// Gather the inputs a decision needs (git trees, ledger answers, history) and
 /// decide. Everything impure happens here; `engine::decide` stays pure.
@@ -56,7 +57,9 @@ pub fn decide_at(
         repo.merge_base(base, head)?
     };
 
-    let mut engine = engine::Engine::new();
+    let cache_path = repo.dir().join(".gate/parse-cache.json");
+    let cache = imports::SharedParseCache::open_shared(repo, &cache_path);
+    let mut engine = engine::Engine::with_shared_cache(Arc::clone(&cache));
     engine.skip_unaffected_hashes = true;
     let facts = if head == "WORKTREE" {
         // Fast zero-pollute working tree overlay without `git add -A` object bloat.
@@ -66,6 +69,7 @@ pub fn decide_at(
     } else {
         engine.facts(repo, cfg, base, head, &diff_base)?
     };
+    let _ = cache.save_shared(repo, &cache_path);
 
     let lookups: BTreeMap<String, Lookup> = facts
         .checks

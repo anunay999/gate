@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-pub const ENGINE: &str = "gate/0.4";
+pub const ENGINE: &str = "gate/0.5";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -271,6 +271,63 @@ fn is_default_ledger_backend(b: &LedgerBackend) -> bool {
     *b == LedgerBackend::Cache
 }
 
+/// Configuration for the opt-in self-maintaining CI workflow
+/// (`.github/workflows/gate-maintain.yml` via `gate generate --maintain`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MaintainConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_maintain_schedule")]
+    pub schedule: String,
+    #[serde(default = "default_maintain_window_days")]
+    pub window_days: u64,
+    #[serde(default = "default_maintain_workflow")]
+    pub workflow: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prove_checks: Vec<String>,
+    #[serde(default = "default_prove_mutants")]
+    pub prove_mutants: usize,
+    #[serde(default = "default_max_escapes")]
+    pub max_escapes_per_year: f64,
+    #[serde(default = "default_maintain_branch")]
+    pub branch: String,
+}
+
+fn default_maintain_schedule() -> String {
+    "0 6 * * 1".into()
+}
+fn default_maintain_window_days() -> u64 {
+    30
+}
+fn default_maintain_workflow() -> String {
+    "gate".into()
+}
+fn default_prove_mutants() -> usize {
+    20
+}
+fn default_max_escapes() -> f64 {
+    0.5
+}
+fn default_maintain_branch() -> String {
+    "gate/maintain".into()
+}
+
+impl Default for MaintainConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            schedule: default_maintain_schedule(),
+            window_days: default_maintain_window_days(),
+            workflow: default_maintain_workflow(),
+            prove_checks: Vec::new(),
+            prove_mutants: default_prove_mutants(),
+            max_escapes_per_year: default_max_escapes(),
+            branch: default_maintain_branch(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Config {
@@ -290,6 +347,10 @@ pub struct Config {
     /// Files whose change makes every map unreliable: everything runs.
     #[serde(default)]
     pub global_invalidators: Vec<String>,
+    /// Explicit environment/toolchain files whose content is folded into every
+    /// check's content hash and whose modification invalidates all checks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_files: Vec<String>,
     #[serde(default)]
     pub rules: Vec<Rule>,
     /// Database name -> schema and migration globs.
@@ -344,6 +405,9 @@ pub struct Config {
     /// cannot weaken the rules judging them.
     #[serde(default, skip_serializing_if = "is_false")]
     pub base_config: bool,
+    /// Optional configuration for the scheduled self-maintenance CI workflow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maintain: Option<MaintainConfig>,
     /// The trained ranking model (`.gate/model.json`), when one is committed.
     /// Not part of the config text; its file hash is part of the policy hash.
     #[serde(skip)]
@@ -493,3 +557,53 @@ fn sorted_services<S: serde::Serializer>(v: &BTreeMap<String, serde_json::Value>
     }
     s.collect_map(v.iter().map(|(k, v)| (k, sort(v))))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v05_engine_and_optional_fields_are_backwards_compatible() {
+        assert_eq!(ENGINE, "gate/0.5");
+        let cfg = Config::parse(r#"{"schema":1,"checks":{}}"#).unwrap();
+        assert!(cfg.env_files.is_empty());
+        assert!(cfg.maintain.is_none());
+        let serialized = serde_json::to_string(&cfg).unwrap();
+        assert!(!serialized.contains("envFiles"));
+        assert!(!serialized.contains("maintain"));
+    }
+
+    #[test]
+    fn maintain_config_defaults_and_env_files_parse() {
+        let def = MaintainConfig::default();
+        assert!(!def.enabled);
+        assert_eq!(def.schedule, "0 6 * * 1");
+        assert_eq!(def.window_days, 30);
+        assert_eq!(def.workflow, "gate");
+        assert!(def.prove_checks.is_empty());
+        assert_eq!(def.prove_mutants, 20);
+        assert_eq!(def.max_escapes_per_year, 0.5);
+        assert_eq!(def.branch, "gate/maintain");
+
+        let cfg = Config::parse(
+            r#"{
+                "schema": 1,
+                "envFiles": ["docker/base.Dockerfile", ".env.ci"],
+                "maintain": { "enabled": true, "proveChecks": ["api:test"] },
+                "checks": {}
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.env_files, vec!["docker/base.Dockerfile", ".env.ci"]);
+        let m = cfg.maintain.as_ref().unwrap();
+        assert!(m.enabled);
+        assert_eq!(m.schedule, "0 6 * * 1");
+        assert_eq!(m.window_days, 30);
+        assert_eq!(m.workflow, "gate");
+        assert_eq!(m.prove_checks, vec!["api:test"]);
+        assert_eq!(m.prove_mutants, 20);
+        assert_eq!(m.max_escapes_per_year, 0.5);
+        assert_eq!(m.branch, "gate/maintain");
+    }
+}
+

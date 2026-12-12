@@ -531,6 +531,8 @@ pub fn run(rows: Vec<Row>, opts: &Options) -> Result<(Model, Eval)> {
                 from: data.unit_time.first().copied().unwrap_or(0),
                 to: data.unit_time.last().copied().unwrap_or(0),
                 params: Some(final_params),
+                window_days: None,
+                half_life_days: None,
             },
         }))?
         .as_bytes(),
@@ -634,6 +636,13 @@ pub struct Options2 {
     pub transitions: bool,
     /// Train only on the last N days before the held-out period.
     pub window_days: Option<i64>,
+    /// Minimum positive training labels required before expanding the window
+    /// (0 disables adaptive expansion).
+    pub min_positives: usize,
+    /// Maximum window length (in days) that adaptive expansion may reach.
+    pub max_window_days: i64,
+    /// Exponential recency decay half-life in days (`None` or <= 0 disables decay).
+    pub recency_half_life_days: Option<f64>,
     /// Keep this share of negative rows (weighted back up).
     pub neg_rate: f64,
     /// Features left out (by name).
@@ -656,7 +665,10 @@ impl Default for Options2 {
             split: 0.6,
             params: Params::default(),
             transitions: false,
-            window_days: Some(21),
+            window_days: Some(30),
+            min_positives: 20,
+            max_window_days: 90,
+            recency_half_life_days: Some(14.0),
             neg_rate: 1.0,
             drop: Vec::new(),
             ablations: false,
@@ -839,6 +851,19 @@ impl Fitted {
     }
 }
 
+/// Deterministic exponential recency weight `2^(-age_days / half_life_days)`
+/// using `predict::det_exp`. Returns `1.0` when `half_life_days` is `None` or
+/// non-positive.
+pub fn recency_weight(age_days: f64, half_life_days: Option<f64>) -> f64 {
+    match half_life_days {
+        Some(hl) if hl.is_finite() && hl > 0.0 => {
+            let age = if age_days.is_finite() { age_days.max(0.0) } else { 0.0 };
+            crate::predict::det_exp(-age * std::f64::consts::LN_2 / hl)
+        }
+        _ => 1.0,
+    }
+}
+
 /// Fit on units in [from, valid), early-stop on the first half of [valid, to),
 /// and fit Venn-ABERS / tied-x isotonic calibration on the disjoint second half
 /// so early-stopping selection never leaks optimism into calibration.
@@ -860,9 +885,18 @@ fn fit2(d: &Dataset2, o: &Options2, from: usize, valid: usize, to: usize) -> Fit
     let val: Vec<&Example2> = pool.iter().copied().filter(|e| e.unit >= valid && e.unit < cal_cut).collect();
     let cal: Vec<&Example2> = pool.iter().copied().filter(|e| e.unit >= cal_cut && e.unit < to_eff).collect();
     let w_neg = 1.0 / o.neg_rate.clamp(1e-3, 1.0);
+    let t_ref = d.unit_time.get(valid.saturating_sub(1)).copied().unwrap_or(0);
     let x: Vec<Vec<f64>> = fit.iter().map(|e| mask2(&e.x, &o.drop)).collect();
     let y: Vec<bool> = fit.iter().map(|e| label(e)).collect();
-    let w: Vec<f64> = y.iter().map(|l| if *l { 1.0 } else { w_neg }).collect();
+    let w: Vec<f64> = fit
+        .iter()
+        .zip(&y)
+        .map(|(e, &l)| {
+            let age_days = (t_ref - d.unit_time[e.unit]).max(0) as f64 / DAY as f64;
+            let decay = recency_weight(age_days, o.recency_half_life_days);
+            decay * if l { 1.0 } else { w_neg }
+        })
+        .collect();
     let vx: Vec<Vec<f64>> = val.iter().map(|e| mask2(&e.x, &o.drop)).collect();
     let vy: Vec<bool> = val.iter().map(|e| label(e)).collect();
     let vw = vec![1.0; val.len()];
@@ -917,6 +951,8 @@ pub struct Ablation {
 #[serde(rename_all = "camelCase")]
 pub struct Eval2 {
     pub train_from_day: f64,
+    pub effective_window_days: f64,
+    pub window_expanded: bool,
     /// Unix time of the first held-out commit (for `gate replay --holdout-from`).
     pub holdout_from: i64,
     pub test_pushes: usize,
@@ -1043,16 +1079,76 @@ fn late_cost(d: &Dataset2, cut: usize) -> (f64, f64, f64) {
     ((full + push).round(), full, push)
 }
 
-fn window_start(d: &Dataset2, cut: usize, days: Option<i64>) -> usize {
-    match (days, d.unit_time.get(cut)) {
-        (Some(w), Some(t)) => d.unit_time.partition_point(|u| *u < t - w * DAY),
+fn window_start(d: &Dataset2, ref_unit: usize, days: Option<i64>) -> usize {
+    match (days, d.unit_time.get(ref_unit)) {
+        (Some(w), Some(&t)) if w > 0 => d.unit_time[..=ref_unit].partition_point(|u| *u < t.saturating_sub(w.saturating_mul(DAY))),
         _ => 0,
     }
 }
 
+/// Strictly backward-looking adaptive sliding window start over `[0, end_exclusive)`.
+/// Returns `(from_unit, effective_window_days, window_expanded, chosen_window_days)`.
+fn adaptive_window(d: &Dataset2, end_exclusive: usize, o: &Options2) -> (usize, f64, bool, Option<i64>) {
+    if end_exclusive == 0 || d.unit_time.is_empty() {
+        return (0, 0.0, false, o.window_days.filter(|&w| w > 0));
+    }
+    let end = end_exclusive.min(d.unit_time.len());
+    let ref_unit = end - 1;
+    let Some(w) = o.window_days.filter(|&w| w > 0) else {
+        let eff = (d.unit_time[ref_unit] - d.unit_time[0]).max(0) as f64 / DAY as f64;
+        return (0, eff, false, None);
+    };
+    let count_positives = |from: usize| -> usize {
+        let valid = end - (end - from) / 5;
+        d.examples
+            .iter()
+            .filter(|e| {
+                e.unit >= from
+                    && e.unit < valid
+                    && e.ready
+                    && e.affected
+                    && (e.deferred || !o.deferred_only)
+                    && if o.transitions { e.trans } else { e.fail }
+            })
+            .count()
+    };
+    let mut from = window_start(d, ref_unit, Some(w));
+    let mut chosen = w;
+    let mut expanded = false;
+    let mut positives = count_positives(from);
+    if o.min_positives > 0 && positives < o.min_positives && o.max_window_days > w && from > 0 {
+        let mut steps: Vec<i64> = [45, 60, 90].into_iter().filter(|&s| s > w && s <= o.max_window_days).collect();
+        if steps.last().copied() != Some(o.max_window_days) {
+            steps.push(o.max_window_days);
+        }
+        for step in steps {
+            let cand_from = window_start(d, ref_unit, Some(step));
+            if cand_from < from {
+                from = cand_from;
+                chosen = step;
+                expanded = true;
+                positives = count_positives(from);
+                if positives >= o.min_positives || from == 0 {
+                    break;
+                }
+            }
+        }
+    }
+    let eff = (d.unit_time[ref_unit] - d.unit_time[from]).max(0) as f64 / DAY as f64;
+    (from, eff, expanded, Some(chosen))
+}
+
+/// Strictly backward-looking adaptive sliding window start over `[0, end_exclusive)`.
+/// Returns `(from_unit, effective_window_days, window_expanded)`.
+pub fn adaptive_window_start(d: &Dataset2, end_exclusive: usize, o: &Options2) -> (usize, f64, bool) {
+    let (from, eff, expanded, _) = adaptive_window(d, end_exclusive, o);
+    (from, eff, expanded)
+}
+
 fn ablate(d: &Dataset2, t: &TestSet, o: &Options2, cut: usize, late: f64, name: &str) -> Ablation {
-    let valid = cut - (cut - window_start(d, cut, o.window_days)) / 5;
-    let f = fit2(d, o, window_start(d, cut, o.window_days), valid, cut);
+    let (from, _, _) = adaptive_window_start(d, cut, o);
+    let valid = cut - (cut - from) / 5;
+    let f = fit2(d, o, from, valid, cut);
     let p: Vec<f64> = t.cands.iter().map(|e| f.prob(e, &o.drop)).collect();
     let s = scorer(t, name, &p, true, late);
     let rule = &s.rule.last().unwrap().1;
@@ -1076,7 +1172,10 @@ pub fn run2(rows: Vec<Row>, o: &Options2) -> Result<(Model, Model, Eval2, crate:
     if n < 20 {
         bail!("{n} commits in the rows; train needs at least 20");
     }
-    let from = window_start(&d, cut, o.window_days);
+    if cut == 0 || cut >= n {
+        bail!("split {:.2} leaves an empty training or held-out period ({n} commits)", o.split);
+    }
+    let (from, effective_window_days, window_expanded, chosen_eval) = adaptive_window(&d, cut, o);
     let valid = cut - (cut - from) / 5;
     let f = fit2(&d, o, from, valid, cut);
     if f.positives == 0 {
@@ -1142,9 +1241,15 @@ pub fn run2(rows: Vec<Row>, o: &Options2) -> Result<(Model, Model, Eval2, crate:
             if o.transitions { "failure label instead" } else { "transition label instead" }.into(),
             base(&|x| x.transitions = !x.transitions),
         ));
-        for w in [Some(7), Some(14), Some(21), None] {
+        for w in [Some(7), Some(14), Some(30), Some(60), Some(90), None] {
             if w != o.window_days {
-                specs.push((format!("training window {}", w.map(|w| format!("{w} days")).unwrap_or("all".into())), base(&|x| x.window_days = w)));
+                specs.push((
+                    format!("training window {}", w.map(|w| format!("{w} days")).unwrap_or("all".into())),
+                    base(&|x| {
+                        x.window_days = w;
+                        x.min_positives = 0;
+                    }),
+                ));
             }
         }
         for r in [0.3, 0.1] {
@@ -1184,6 +1289,8 @@ pub fn run2(rows: Vec<Row>, o: &Options2) -> Result<(Model, Model, Eval2, crate:
     let eval = Eval2 {
         holdout_from: d.unit_time[cut],
         train_from_day: (d.unit_time[from] - d.unit_time[0]) as f64 / DAY as f64,
+        effective_window_days,
+        window_expanded,
         test_pushes: t.pushes,
         candidates: t.cands.len(),
         failures: t.failures,
@@ -1206,22 +1313,31 @@ pub fn run2(rows: Vec<Row>, o: &Options2) -> Result<(Model, Model, Eval2, crate:
     };
 
     // The model to ship: the same recipe on the latest window, calibrated on its last fifth.
-    let from_all = window_start(&d, n - 1, o.window_days);
+    let (from_all, _, _, chosen_all) = adaptive_window(&d, n, o);
     let valid_all = n - (n - from_all) / 5;
     let ship_opts = Options2 { params: Params { trees: f.booster.trees.len().max(1), ..o.params.clone() }, ablations: false, all_results: false, ..o.clone() };
     let ship = fit2(&d, &ship_opts, from_all, valid_all, n);
-    let model = assemble(&d, o, ship, &d.tracker, late_cost(&d, n).0, (from_all, n - 1))?;
+    let model = assemble(&d, o, ship, &d.tracker, late_cost(&d, n).0, (from_all, n - 1), chosen_all)?;
     // The model the evaluation measured, for a replay whose held-out period it never saw.
-    let measured = assemble(&d, o, f, d.frozen.as_ref().unwrap_or(&d.tracker), late, (from, cut - 1))?;
+    let measured = assemble(&d, o, f, d.frozen.as_ref().unwrap_or(&d.tracker), late, (from, cut - 1), chosen_eval)?;
     Ok((model, measured, eval, d.state))
 }
 
-fn assemble(d: &Dataset2, o: &Options2, f: Fitted, tables: &Tracker, late: f64, span: (usize, usize)) -> Result<Model> {
+fn assemble(
+    d: &Dataset2,
+    o: &Options2,
+    f: Fitted,
+    tables: &Tracker,
+    late: f64,
+    span: (usize, usize),
+    window_days: Option<i64>,
+) -> Result<Model> {
     let used: Vec<String> = FEATURES2.iter().filter(|f| !o.drop.iter().any(|d| d == *f)).map(|s| s.to_string()).collect();
     let flaky = FlakyModel::fit(&d.failures.iter().filter(|x| x.0 <= span.1).map(|x| (x.1.clone(), x.2, x.3)).collect::<Vec<_>>());
     let mut booster = f.booster;
     booster.gain = booster.gain.iter().map(|g| round6(*g)).collect();
     let (prior, checks, paths) = frozen_tables(tables, &flaky);
+    let half_life_days = o.recency_half_life_days.filter(|hl| hl.is_finite() && *hl > 0.0);
     Model::parse(
         serde_json::to_string(&serde_json::json!({
             "schema": 2,
@@ -1238,6 +1354,8 @@ fn assemble(d: &Dataset2, o: &Options2, f: Fitted, tables: &Tracker, late: f64, 
                 from: d.unit_time[span.0],
                 to: d.unit_time[span.1],
                 params: Some(Params { trees: booster.trees.len(), ..o.params.clone() }),
+                window_days,
+                half_life_days,
             },
             "booster": booster,
             "calibration": f.calibration,
@@ -1278,9 +1396,15 @@ pub fn markdown2(e: &Eval2) -> String {
     let mut o = String::new();
     let pct = |v: f64| if v.is_nan() { "n/a".into() } else { format!("{:.1}%", v * 100.0) };
     let _ = writeln!(o, "# Evidence ranker (schema 2): held-out evaluation\n");
-    let _ = writeln!(o, "Trained from day {:.1} on {} rows ({} positive), {} trees; calibrated on the last fifth of the training period.\n", e.train_from_day, e.fit_rows, e.fit_positives, e.trees);
+    let expanded = if e.window_expanded { " (expanded)" } else { "" };
+    let _ = writeln!(
+        o,
+        "Trained from day {:.1} (window {:.1} days{expanded}) on {} rows ({} positive), {} trees; calibrated on the last fifth of the training period.\n",
+        e.train_from_day, e.effective_window_days, e.fit_rows, e.fit_positives, e.trees
+    );
     let _ = writeln!(o, "| Held-out period | Count |\n| --- | ---: |");
     let _ = writeln!(o, "| First held-out commit (unix time, for `gate replay --holdout-from`) | {} |", e.holdout_from);
+    let _ = writeln!(o, "| Effective training window | {:.1} days{} |", e.effective_window_days, if e.window_expanded { " (expanded)" } else { "" });
     let _ = writeln!(o, "| Push decisions (pull request commits) | {} |", e.test_pushes);
     let _ = writeln!(o, "| Non-flaky pull request failures | {} ({} transitions) |", e.failures, e.transitions);
     let _ = writeln!(o, "| Caught by checks required at push | {} ({}) |", e.caught_by_required, pct(e.caught_by_required as f64 / e.failures.max(1) as f64));
@@ -1328,4 +1452,120 @@ pub fn markdown2(e: &Eval2) -> String {
         }
     }
     o
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synthetic_dataset(days: usize, per_day: usize, fail_at: impl Fn(usize, usize) -> bool) -> Dataset2 {
+        let mut examples = Vec::new();
+        let mut unit_time = Vec::new();
+        let mut ready_units = Vec::new();
+        let mut unit_minutes = Vec::new();
+        let step = DAY / per_day as i64;
+        for day in 0..days {
+            for slot in 0..per_day {
+                let unit = unit_time.len();
+                let t = 1_700_000_000 + (day as i64) * DAY + (slot as i64) * step;
+                unit_time.push(t);
+                ready_units.push(true);
+                unit_minutes.push((10.0, 2.0));
+                let fail = fail_at(day, slot);
+                examples.push(Example2 {
+                    unit,
+                    check: "web:e2e".into(),
+                    x: vec![0.0; FEATURES2.len()],
+                    x1: [0.0; 13],
+                    x1f: [0.0; 13],
+                    fail,
+                    trans: fail,
+                    deferred: true,
+                    push: false,
+                    ready: true,
+                    affected: true,
+                    minutes: 5.0,
+                    hist_fail: 0,
+                    proximity: 100,
+                });
+            }
+        }
+        Dataset2 {
+            examples,
+            unit_time,
+            ready_units,
+            unit_minutes,
+            failures: Vec::new(),
+            state: Default::default(),
+            tracker: Tracker::default(),
+            frozen: None,
+        }
+    }
+
+    #[test]
+    fn recency_weight_follows_half_life_and_disables_cleanly() {
+        assert_eq!(recency_weight(0.0, Some(14.0)), 1.0);
+        assert_eq!(recency_weight(-5.0, Some(14.0)), 1.0);
+        assert!((recency_weight(14.0, Some(14.0)) - 0.5).abs() < 1e-12);
+        assert!((recency_weight(28.0, Some(14.0)) - 0.25).abs() < 1e-12);
+        assert!(recency_weight(10.0, Some(14.0)) > recency_weight(20.0, Some(14.0)));
+        assert_eq!(recency_weight(30.0, None), 1.0);
+        assert_eq!(recency_weight(30.0, Some(0.0)), 1.0);
+        assert_eq!(recency_weight(30.0, Some(-7.0)), 1.0);
+    }
+
+    #[test]
+    fn adaptive_window_keeps_30d_when_positives_meet_floor() {
+        // 90 days, 2 commits/day; every commit fails so 30d easily has >= 20 positives.
+        let d = synthetic_dataset(90, 2, |_, _| true);
+        let o = Options2::default();
+        let (from, eff, expanded) = adaptive_window_start(&d, 150, &o);
+        assert!(!expanded);
+        assert!(from > 0);
+        assert!((29.0..=30.0 + 1e-9).contains(&eff), "eff={eff}");
+    }
+
+    #[test]
+    fn adaptive_window_expands_on_sparse_recent_positives_with_zero_leakage() {
+        // 90 days, 2 commits/day (cut = 150 -> Day 75):
+        // Only 2 failures in Days 45..75, 25 failures in Days 15..45.
+        let mut d = synthetic_dataset(90, 2, |day, slot| {
+            if (45..75).contains(&day) {
+                (day == 50 || day == 60) && slot == 0
+            } else if (15..45).contains(&day) {
+                slot == 0
+            } else {
+                false
+            }
+        });
+        let o = Options2::default();
+        let (from, eff, expanded) = adaptive_window_start(&d, 150, &o);
+        assert!(expanded);
+        assert!(eff > 30.0 && eff <= 60.5, "eff={eff}");
+        assert!(from < 90);
+
+        // Zero leakage: mutating held-out [150, 180) timestamps and labels must not change the window.
+        for u in 150..d.unit_time.len() {
+            d.unit_time[u] += 365 * DAY;
+        }
+        for e in &mut d.examples {
+            if e.unit >= 150 {
+                e.fail = true;
+                e.trans = true;
+            }
+        }
+        assert_eq!(adaptive_window_start(&d, 150, &o), (from, eff, expanded));
+
+        // Disabling expansion via min_positives = 0 keeps the 30d window.
+        let fixed = Options2 { min_positives: 0, ..o.clone() };
+        let (_, eff_fixed, exp_fixed) = adaptive_window_start(&d, 150, &fixed);
+        assert!(!exp_fixed);
+        assert!(eff_fixed <= 30.0 + 1e-9);
+
+        // Unbounded window_days = None starts at 0 and does not report expansion.
+        let unbounded = Options2 { window_days: None, ..o };
+        let (from_all, _, exp_all) = adaptive_window_start(&d, 150, &unbounded);
+        assert_eq!(from_all, 0);
+        assert!(!exp_all);
+    }
 }

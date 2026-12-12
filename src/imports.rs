@@ -10,10 +10,21 @@
 use crate::git::{Repo, Tree};
 use crate::graph::{normalize, Graph};
 use anyhow::Result;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// On-disk schema version for `.gate/parse-cache.json`. Bump on any lexer/parser change.
+pub const PARSE_CACHE_VERSION: u32 = 1;
+/// Maximum number of entries retained when persisting the parse cache to disk.
+pub const MAX_PARSE_CACHE_ENTRIES: usize = 50_000;
+/// Default entry TTL (days) when pruning the persisted parse cache on save.
+pub const PARSE_CACHE_TTL_DAYS: u64 = 30;
 
 const TS_EXT: [&str; 8] = ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"];
 const RESOLVE_EXT: [&str; 10] = ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "json", "d.ts"];
@@ -23,6 +34,14 @@ const FS_MODULES: [&str; 14] = [
     "fs", "node:fs", "fs/promises", "node:fs/promises", "fs-extra", "graceful-fs", "glob", "fast-glob", "globby", "tinyglobby", "dotenv",
     "child_process", "node:child_process", "execa",
 ];
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+fn now_epoch() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
 
 pub fn ext(path: &str) -> &str {
     let file = path.rsplit('/').next().unwrap_or(path);
@@ -35,32 +54,57 @@ pub fn is_code(path: &str) -> bool {
     TS_EXT.contains(&e) || e == "py" || e == "go"
 }
 
-#[derive(Debug, Clone, Default)]
+/// Language-namespaced parse cache key (`"{lang}:{oid}"`) so identical blob
+/// content across TS/JS, Python, and Go files never collides.
+pub fn parse_cache_key(path: &str, oid: &str) -> String {
+    let lang = match ext(path) {
+        "py" => "py",
+        "go" => "go",
+        _ => "ts",
+    };
+    format!("{lang}:{oid}")
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct Parsed {
     /// TS/JS runtime import specifiers (and `import type` when needed).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub specs: Vec<String>,
     /// TS/JS `import type` / `export type` specifiers (do NOT trigger runtime `FS_MODULES`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub type_specs: Vec<String>,
     /// Named imports per specifier for barrel-file pruning (`spec -> imported names`; empty = star/default/side-effect).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub named_imports: Vec<(String, Vec<String>)>,
     /// Barrel re-exports: `exported_name -> (specifier, original_name)` when this file is a pure re-export barrel.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub reexports: BTreeMap<String, (String, String)>,
     /// True if the file contains only `export ... from ...` / comments (pure barrel).
+    #[serde(skip_serializing_if = "is_false")]
     pub is_pure_barrel: bool,
     /// Python only: (module, imported names) pairs.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub py: Vec<(String, Vec<String>)>,
     /// Go only: imported package paths.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub go_imports: Vec<String>,
     /// Go only: `//go:embed` globs relative to the file's directory.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub go_embeds: Vec<String>,
+    #[serde(skip_serializing_if = "is_false")]
     pub dynamic: bool,
     /// Reads files or lists directories at run time.
+    #[serde(skip_serializing_if = "is_false")]
     pub reads: bool,
     /// Deterministic semantic content hash (comments, whitespace, Python docstrings stripped).
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub semantic_hash: String,
     /// Top-level exported/defined symbol hashes (for opt-in HyRTS/NameRTS refinement).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub symbol_hashes: BTreeMap<String, String>,
     /// True when the file has top-level side effects / decorators / reflection that prevent safe symbol pruning.
+    #[serde(skip_serializing_if = "is_false")]
     pub symbol_unsafe: bool,
 }
 
@@ -88,6 +132,9 @@ pub struct TestMap {
     pub undeclared_reads: Vec<String>,
     /// Files identified as pure re-export barrels (for fan-out diagnostics).
     pub barrels: BTreeSet<String>,
+    /// `(importer_file, output_path)` pairs where an import matched `opts.generated`
+    /// without a narrower `generated_sources` mapping and failed open to `pkg:<owner>`.
+    pub generated_fallbacks: Vec<(String, String)>,
     /// Lazily cached reverse adjacency list (target -> importers) so repeated
     /// `entrypoints_reaching` calls are O(reachable) instead of rebuilding every time.
     reverse_cache: OnceCell<HashMap<String, Vec<String>>>,
@@ -212,29 +259,248 @@ impl MapOptions {
     }
 }
 
-/// Thread-safe shared cache of parsed blobs so parallel `replay` and `records`
-/// workers never re-parse the same blob OID across threads.
-#[derive(Default)]
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Deserialize)]
+struct DiskCache {
+    v: u32,
+    #[serde(default)]
+    entries: HashMap<String, DiskEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DiskEntry {
+    #[serde(default)]
+    t: u64,
+    #[serde(default)]
+    p: Parsed,
+}
+
+#[derive(Serialize)]
+struct DiskCacheRef<'a> {
+    v: u32,
+    entries: BTreeMap<&'a str, DiskEntryRef<'a>>,
+}
+
+#[derive(Serialize)]
+struct DiskEntryRef<'a> {
+    t: u64,
+    p: &'a Parsed,
+}
+
+/// Thread-safe, persistent OID-keyed cache of parsed blobs so parallel `replay`,
+/// `records`, `decide`, and sibling git worktrees never re-parse unchanged blobs.
 pub struct SharedParseCache {
-    parsed: RwLock<HashMap<String, Arc<Parsed>>>,
+    parsed: RwLock<HashMap<String, (Arc<Parsed>, AtomicU64)>>,
+    dirty: AtomicBool,
+    hits: AtomicU64,
+    misses: AtomicU64,
+}
+
+impl Default for SharedParseCache {
+    fn default() -> Self {
+        Self {
+            parsed: RwLock::new(HashMap::new()),
+            dirty: AtomicBool::new(false),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+        }
+    }
 }
 
 impl SharedParseCache {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
     }
-    pub fn get(&self, oid: &str) -> Option<Arc<Parsed>> {
-        self.parsed.read().ok()?.get(oid).cloned()
-    }
-    pub fn insert(&self, oid: String, parsed: Arc<Parsed>) {
-        if let Ok(mut w) = self.parsed.write() {
-            w.insert(oid, parsed);
+
+    /// Load a persisted parse cache from `path`. Strictly fail-open: missing,
+    /// corrupt, or version-mismatched files return a fresh empty cache.
+    pub fn open_file(path: &Path) -> Result<Arc<Self>> {
+        let cache = Self::new();
+        if path.exists() {
+            cache.load_into(path);
         }
+        Ok(cache)
+    }
+
+    /// Load and merge both `local_path` (e.g. `.gate/parse-cache.json`) and
+    /// `repo.common_dir()/gate-parse-cache.json` (shared across git worktrees),
+    /// keeping the newest `t` timestamp on key collisions.
+    pub fn open_shared(repo: &Repo, local_path: &Path) -> Arc<Self> {
+        let cache = Self::new();
+        if local_path.exists() {
+            cache.load_into(local_path);
+        }
+        if let Ok(common) = repo.common_dir() {
+            let shared_path = common.join("gate-parse-cache.json");
+            if shared_path != local_path && shared_path.exists() {
+                cache.load_into(&shared_path);
+            }
+        }
+        cache
+    }
+
+    fn load_into(&self, path: &Path) {
+        let Ok(bytes) = std::fs::read(path) else {
+            return;
+        };
+        let Ok(disk) = serde_json::from_slice::<DiskCache>(&bytes) else {
+            return;
+        };
+        if disk.v != PARSE_CACHE_VERSION {
+            return;
+        }
+        let Ok(mut w) = self.parsed.write() else {
+            return;
+        };
+        for (k, entry) in disk.entries {
+            match w.get_mut(&k) {
+                Some((existing_p, existing_ts)) => {
+                    let prev_t = existing_ts.load(Ordering::Relaxed);
+                    if entry.t > prev_t {
+                        *existing_p = Arc::new(entry.p);
+                        existing_ts.store(entry.t, Ordering::Relaxed);
+                    }
+                }
+                None => {
+                    w.insert(k, (Arc::new(entry.p), AtomicU64::new(entry.t)));
+                }
+            }
+        }
+    }
+
+    /// Look up a cached `Parsed` entry taking ONLY a read lock and updating
+    /// its last-used epoch timestamp via `Ordering::Relaxed`.
+    pub fn get(&self, key: &str) -> Option<Arc<Parsed>> {
+        let guard = self.parsed.read().ok()?;
+        if let Some((parsed, ts)) = guard.get(key) {
+            ts.store(now_epoch(), Ordering::Relaxed);
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            Some(Arc::clone(parsed))
+        } else {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            None
+        }
+    }
+
+    pub fn insert(&self, key: String, parsed: Arc<Parsed>) {
+        self.insert_with_ts(key, parsed, now_epoch());
+    }
+
+    fn insert_with_ts(&self, key: String, parsed: Arc<Parsed>, ts: u64) {
+        if let Ok(mut w) = self.parsed.write() {
+            w.insert(key, (parsed, AtomicU64::new(ts)));
+            self.dirty.store(true, Ordering::Release);
+        }
+    }
+
+    /// Persist the cache atomically to `path` if dirty, pruning entries older
+    /// than `ttl_days` and capping at `MAX_PARSE_CACHE_ENTRIES` (keeping newest `(t, key)`).
+    /// Returns `Ok(false)` without touching disk when the cache is not dirty.
+    pub fn save_file(&self, path: &Path, ttl_days: u64) -> Result<bool> {
+        if !self.dirty.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let wrote = self.write_file_with_limits(path, ttl_days, MAX_PARSE_CACHE_ENTRIES)?;
+        if wrote {
+            self.dirty.store(false, Ordering::Release);
+        }
+        Ok(wrote)
+    }
+
+    /// Persist the cache to `repo.common_dir()/gate-parse-cache.json` (shared across
+    /// all git worktrees, inside `.git/` so never untracked), and ALSO to `local_path`
+    /// ONLY when `local_path.parent()` (e.g. `.gate/`) already exists on disk.
+    pub fn save_shared(&self, repo: &Repo, local_path: &Path) -> Result<bool> {
+        if !self.dirty.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let mut wrote = false;
+        let mut last_err: Option<anyhow::Error> = None;
+        if let Ok(common) = repo.common_dir() {
+            let shared_path = common.join("gate-parse-cache.json");
+            if shared_path != local_path {
+                match self.write_file_with_limits(&shared_path, PARSE_CACHE_TTL_DAYS, MAX_PARSE_CACHE_ENTRIES) {
+                    Ok(w) => wrote |= w,
+                    Err(e) => last_err = Some(e),
+                }
+            }
+        }
+        if local_path.parent().is_some_and(|p| p.is_dir()) {
+            match self.write_file_with_limits(local_path, PARSE_CACHE_TTL_DAYS, MAX_PARSE_CACHE_ENTRIES) {
+                Ok(w) => wrote |= w,
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if wrote {
+            self.dirty.store(false, Ordering::Release);
+            Ok(true)
+        } else if let Some(e) = last_err {
+            Err(e)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn write_file_with_limits(&self, path: &Path, ttl_days: u64, max_entries: usize) -> Result<bool> {
+        let now = now_epoch();
+        let cutoff = now.saturating_sub(ttl_days.saturating_mul(86_400));
+        let mut items: Vec<(u64, String, Arc<Parsed>)> = {
+            let Ok(guard) = self.parsed.read() else {
+                return Ok(false);
+            };
+            guard
+                .iter()
+                .filter_map(|(k, (p, ts))| {
+                    let t = ts.load(Ordering::Relaxed);
+                    (t >= cutoff).then(|| (t, k.clone(), Arc::clone(p)))
+                })
+                .collect()
+        };
+        if items.len() > max_entries {
+            items.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            let drop_n = items.len() - max_entries;
+            items.drain(..drop_n);
+        }
+        let mut entries: BTreeMap<&str, DiskEntryRef<'_>> = BTreeMap::new();
+        for (t, k, p) in &items {
+            entries.insert(k.as_str(), DiskEntryRef { t: *t, p: p.as_ref() });
+        }
+        let disk = DiskCacheRef { v: PARSE_CACHE_VERSION, entries };
+        let bytes = serde_json::to_vec(&disk)?;
+
+        if let Some(dir) = path.parent() {
+            if !dir.as_os_str().is_empty() {
+                std::fs::create_dir_all(dir)?;
+            }
+        }
+        let pid = std::process::id();
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "parse-cache.json".to_string());
+        let tmp = path.with_file_name(format!("{file_name}.tmp.{pid}.{seq}"));
+        if let Err(e) = std::fs::write(&tmp, &bytes) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        Ok(true)
+    }
+
+    /// Return `(hits, misses, len)`.
+    pub fn stats(&self) -> (u64, u64, usize) {
+        let len = self.parsed.read().map(|g| g.len()).unwrap_or(0);
+        (self.hits.load(Ordering::Relaxed), self.misses.load(Ordering::Relaxed), len)
     }
 }
 
-/// Parses and resolves imports. Parse results are cached by blob id, so the
-/// same file content is never parsed twice, across commits and threads included.
+/// Parses and resolves imports. Parse results are cached by `(lang, blob oid)`, so the
+/// same file content is never parsed twice, across commits, threads, and worktrees included.
 pub struct Importer {
     parsed: HashMap<String, Arc<Parsed>>,
     shared: Option<Arc<SharedParseCache>>,
@@ -284,12 +550,13 @@ impl Importer {
     }
 
     pub fn parse(&mut self, repo: &Repo, tree: &Tree, path: &str, oid: &str) -> Result<Arc<Parsed>> {
-        if let Some(p) = self.parsed.get(oid) {
+        let key = parse_cache_key(path, oid);
+        if let Some(p) = self.parsed.get(&key) {
             return Ok(Arc::clone(p));
         }
         if let Some(s) = &self.shared {
-            if let Some(p) = s.get(oid) {
-                self.parsed.insert(oid.to_string(), Arc::clone(&p));
+            if let Some(p) = s.get(&key) {
+                self.parsed.insert(key, Arc::clone(&p));
                 return Ok(p);
             }
         }
@@ -301,9 +568,9 @@ impl Importer {
             _ => parse_ts(&text),
         });
         if let Some(s) = &self.shared {
-            s.insert(oid.to_string(), Arc::clone(&p));
+            s.insert(key.clone(), Arc::clone(&p));
         }
-        self.parsed.insert(oid.to_string(), Arc::clone(&p));
+        self.parsed.insert(key, Arc::clone(&p));
         Ok(p)
     }
 
@@ -580,6 +847,7 @@ impl Importer {
 
     /// Some(node) when resolved, None when external, Err(()) when it should
     /// have resolved inside the repo and did not.
+    #[allow(clippy::too_many_arguments)]
     fn resolve_ts(
         &mut self,
         repo: &Repo,
@@ -590,6 +858,7 @@ impl Importer {
         spec: &str,
         tsconfig: &TsConfig,
         buf: &mut String,
+        generated_fallbacks: &mut Vec<(String, String)>,
     ) -> Result<std::result::Result<Option<String>, ()>> {
         // Handle Node subpath `#imports` BEFORE stripping `#` query/fragment.
         if spec.starts_with('#') {
@@ -620,6 +889,7 @@ impl Importer {
                 }
                 if opts.generated.as_ref().is_some_and(|g| g.is_match(p.as_str())) {
                     if let Some(owner) = graph.owner(p) {
+                        generated_fallbacks.push((file.to_string(), p.clone()));
                         return Ok(Ok(Some(format!("pkg:{owner}"))));
                     }
                 }
@@ -935,7 +1205,7 @@ impl Importer {
                     None => parsed.specs.iter().chain(&parsed.type_specs).map(String::as_str).collect(),
                 };
                 for spec in all_specs {
-                    match self.resolve_ts(repo, tree, graph, opts, &file, spec, &tsconfig, &mut buf)? {
+                    match self.resolve_ts(repo, tree, graph, opts, &file, spec, &tsconfig, &mut buf, &mut m.generated_fallbacks)? {
                         Ok(Some(node)) => {
                             if opts.symbol_map && !node.starts_with("pkg:") {
                                 // Record which named symbols `file` imported from `node`.
@@ -2185,5 +2455,210 @@ mod tests {
         let p = parse_go("package main\nimport (\n  \"fmt\"\n  \"github.com/acme/lib/util\"\n)\n//go:embed templates/*.html\nvar fs embed.FS\n");
         assert_eq!(p.go_imports, ["fmt", "github.com/acme/lib/util"]);
         assert_eq!(p.go_embeds, ["templates/*.html"]);
+    }
+
+    fn run_git(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    #[test]
+    fn parse_cache_round_trip_and_language_keys() {
+        assert_eq!(parse_cache_key("src/a.ts", "abc"), "ts:abc");
+        assert_eq!(parse_cache_key("src/a.jsx", "abc"), "ts:abc");
+        assert_eq!(parse_cache_key("pkg/a.py", "abc"), "py:abc");
+        assert_eq!(parse_cache_key("cmd/a.go", "abc"), "go:abc");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("parse-cache.json");
+
+        let ts = Arc::new(parse_ts("import { a } from './a';\nimport type { T } from 'node:fs';\nexport { a } from './a';\n"));
+        let py = Arc::new(parse_python("from pkg import mod\nopen('data.txt')\n"));
+        let go = Arc::new(parse_go("package main\nimport \"fmt\"\n//go:embed assets/*.txt\nvar x int\n"));
+
+        let cache = SharedParseCache::new();
+        assert_eq!(cache.stats(), (0, 0, 0));
+        // Clean cache is a no-op on save.
+        assert!(!cache.save_file(&path, PARSE_CACHE_TTL_DAYS).unwrap());
+        assert!(!path.exists());
+
+        cache.insert(parse_cache_key("a.ts", "oid1"), Arc::clone(&ts));
+        cache.insert(parse_cache_key("a.py", "oid1"), Arc::clone(&py));
+        cache.insert(parse_cache_key("a.go", "oid1"), Arc::clone(&go));
+        assert_eq!(cache.stats(), (0, 0, 3));
+
+        assert!(cache.save_file(&path, PARSE_CACHE_TTL_DAYS).unwrap());
+        assert!(path.exists());
+        // Second save without new inserts is a no-op.
+        assert!(!cache.save_file(&path, PARSE_CACHE_TTL_DAYS).unwrap());
+
+        // Verify compact wire format and version header.
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(val["v"], PARSE_CACHE_VERSION);
+        assert!(val["entries"]["ts:oid1"]["p"].get("goImports").is_none());
+        assert!(val["entries"]["go:oid1"]["p"].get("dynamic").is_none());
+
+        // Reload and verify round-trip equality and hit/miss tracking.
+        let loaded = SharedParseCache::open_file(&path).unwrap();
+        assert_eq!(loaded.stats(), (0, 0, 3));
+        assert_eq!(loaded.get("ts:oid1").as_deref(), Some(ts.as_ref()));
+        assert_eq!(loaded.get("py:oid1").as_deref(), Some(py.as_ref()));
+        assert_eq!(loaded.get("go:oid1").as_deref(), Some(go.as_ref()));
+        assert!(loaded.get("ts:missing").is_none());
+        assert_eq!(loaded.stats(), (3, 1, 3));
+        // Reads alone do not mark the cache dirty.
+        assert!(!loaded.save_file(&path, PARSE_CACHE_TTL_DAYS).unwrap());
+    }
+
+    #[test]
+    fn parse_cache_fail_open_on_missing_corrupt_and_version_mismatch() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // Missing file -> empty cache.
+        let missing = tmp.path().join("does-not-exist.json");
+        let c = SharedParseCache::open_file(&missing).unwrap();
+        assert_eq!(c.stats(), (0, 0, 0));
+
+        // Corrupt JSON -> empty cache.
+        let corrupt = tmp.path().join("corrupt.json");
+        std::fs::write(&corrupt, "{not valid json").unwrap();
+        let c = SharedParseCache::open_file(&corrupt).unwrap();
+        assert_eq!(c.stats(), (0, 0, 0));
+
+        // Version mismatch -> empty cache.
+        let mismatch = tmp.path().join("mismatch.json");
+        std::fs::write(
+            &mismatch,
+            format!(r#"{{"v":{},"entries":{{"ts:abc":{{"t":1765500000,"p":{{"specs":["./x"]}}}}}}}}"#, PARSE_CACHE_VERSION + 99),
+        )
+        .unwrap();
+        let c = SharedParseCache::open_file(&mismatch).unwrap();
+        assert_eq!(c.stats(), (0, 0, 0));
+    }
+
+    #[test]
+    fn parse_cache_ttl_and_max_entries_eviction() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("evict.json");
+        let now = now_epoch();
+
+        let cache = SharedParseCache::new();
+        let p = Arc::new(parse_ts("import './a';\n"));
+        // Expired entry (way older than 30 days).
+        cache.insert_with_ts("ts:expired".into(), Arc::clone(&p), 100);
+        // Five valid entries with ascending timestamps.
+        cache.insert_with_ts("ts:k1".into(), Arc::clone(&p), now.saturating_sub(500));
+        cache.insert_with_ts("ts:k2".into(), Arc::clone(&p), now.saturating_sub(400));
+        cache.insert_with_ts("ts:k3".into(), Arc::clone(&p), now.saturating_sub(300));
+        cache.insert_with_ts("ts:k4".into(), Arc::clone(&p), now.saturating_sub(200));
+        cache.insert_with_ts("ts:k5".into(), Arc::clone(&p), now.saturating_sub(100));
+
+        // Accessing `ts:k1` refreshes its last-used timestamp to `now` so it survives max-entries eviction.
+        assert!(cache.get("ts:k1").is_some());
+
+        // Write with cap = 3: drops `ts:expired` (TTL) and keeps the 3 newest (`ts:k1`, `ts:k5`, `ts:k4`).
+        assert!(cache.write_file_with_limits(&path, PARSE_CACHE_TTL_DAYS, 3).unwrap());
+        let reloaded = SharedParseCache::open_file(&path).unwrap();
+        assert_eq!(reloaded.stats().2, 3);
+        assert!(reloaded.get("ts:expired").is_none());
+        assert!(reloaded.get("ts:k2").is_none());
+        assert!(reloaded.get("ts:k3").is_none());
+        assert!(reloaded.get("ts:k1").is_some());
+        assert!(reloaded.get("ts:k4").is_some());
+        assert!(reloaded.get("ts:k5").is_some());
+    }
+
+    #[test]
+    fn parse_cache_shared_avoids_creating_untracked_gate_dir_and_merges_newest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        run_git(dir, &["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("a.ts"), "export const a = 1;\n").unwrap();
+        run_git(dir, &["add", "-A"]);
+        run_git(dir, &["commit", "-q", "-m", "init"]);
+
+        let repo = Repo::open(dir).unwrap();
+        let local_path = dir.join(".gate/parse-cache.json");
+        let shared_path = repo.common_dir().unwrap().join("gate-parse-cache.json");
+
+        // Without `.gate/`, save_shared writes ONLY to common_dir and does NOT create `.gate/`.
+        let cache = SharedParseCache::open_shared(&repo, &local_path);
+        let p_old = Arc::new(parse_ts("import './old';\n"));
+        cache.insert_with_ts("ts:k".into(), Arc::clone(&p_old), now_epoch().saturating_sub(100));
+        assert!(cache.save_shared(&repo, &local_path).unwrap());
+        assert!(shared_path.exists());
+        assert!(!dir.join(".gate").exists());
+
+        // Create `.gate/` and write an even newer entry to `local_path`; verify merge picks newest `t`.
+        std::fs::create_dir_all(dir.join(".gate")).unwrap();
+        let local_only = SharedParseCache::new();
+        let p_new = Arc::new(parse_ts("import './new';\n"));
+        local_only.insert_with_ts("ts:k".into(), Arc::clone(&p_new), now_epoch());
+        assert!(local_only.save_file(&local_path, PARSE_CACHE_TTL_DAYS).unwrap());
+
+        let merged = SharedParseCache::open_shared(&repo, &local_path);
+        assert_eq!(merged.get("ts:k").as_deref(), Some(p_new.as_ref()));
+
+        // With `.gate/` already present, save_shared writes BOTH shared and local caches.
+        let p_third = Arc::new(parse_ts("import './third';\n"));
+        merged.insert("ts:k2".into(), Arc::clone(&p_third));
+        assert!(merged.save_shared(&repo, &local_path).unwrap());
+        assert!(SharedParseCache::open_file(&local_path).unwrap().get("ts:k2").is_some());
+        assert!(SharedParseCache::open_file(&shared_path).unwrap().get("ts:k2").is_some());
+    }
+
+    #[test]
+    fn test_map_records_generated_fallbacks_only_without_generated_sources() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        std::fs::create_dir_all(dir.join("apps/web/src")).unwrap();
+        std::fs::create_dir_all(dir.join("apps/web/tests")).unwrap();
+        std::fs::write(dir.join("package.json"), r#"{"name":"root","workspaces":["apps/*"]}"#).unwrap();
+        std::fs::write(dir.join("apps/web/package.json"), r#"{"name":"web"}"#).unwrap();
+        std::fs::write(dir.join("apps/web/src/origin.ts"), "export const x = 1;\n").unwrap();
+        std::fs::write(
+            dir.join("apps/web/tests/app.test.ts"),
+            "import { a } from '../dist/unmapped.js';\nimport { b } from '../dist/mapped.js';\n",
+        )
+        .unwrap();
+        run_git(dir, &["init", "-q", "-b", "main"]);
+        run_git(dir, &["add", "-A"]);
+        run_git(dir, &["commit", "-q", "-m", "init"]);
+
+        let repo = Repo::open(dir).unwrap();
+        let tree = repo.tree("HEAD").unwrap();
+        let cfg = crate::config::Config::parse(
+            r#"{
+                "schema": 1,
+                "generated": ["apps/*/dist/**"],
+                "generatedSources": { "apps/web/dist/mapped.js": ["apps/web/src/origin.ts"] },
+                "checks": {
+                    "web:test": {
+                        "project": "web",
+                        "kind": "mapped",
+                        "command": "true",
+                        "entrypoints": ["apps/web/tests/*.test.ts"]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let graph = Graph::build(&repo, &tree, &cfg).unwrap();
+        let opts = MapOptions::for_check(&cfg, &cfg.checks["web:test"]).unwrap();
+        let mut imp = Importer::new();
+        let m = imp.map(&repo, &tree, &graph, &opts, &["apps/web/tests/app.test.ts".to_string()]).unwrap();
+
+        assert_eq!(
+            m.generated_fallbacks,
+            vec![("apps/web/tests/app.test.ts".to_string(), "apps/web/dist/unmapped.js".to_string())]
+        );
+        assert!(m.packages.contains("web"));
+        assert!(m.files.contains("apps/web/src/origin.ts"));
     }
 }
