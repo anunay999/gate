@@ -20,14 +20,26 @@ outputs:
 runs:
   using: composite
   steps:
-    # Cache the installed binary per runner OS/arch and action ref/source so
-    # repeated runs restore in a couple of seconds.
+    # Cache the installed binary per runner OS/arch, action ref and source, so
+    # repeated runs restore in a couple of seconds. The key is built in a run
+    # step: in the cache step's `with:`, github.action_ref is actions/cache's
+    # own ref and hashFiles cannot read the action's directory.
+    - name: Cache key
+      id: key
+      shell: bash
+      env:
+        ACTION_REF: ${{ github.action_ref }}
+      run: |
+        set -euo pipefail
+        if command -v sha256sum >/dev/null 2>&1; then sum=sha256sum; else sum="shasum -a 256"; fi
+        src="$(cd "$GITHUB_ACTION_PATH" && find Cargo.toml Cargo.lock src -type f -print0 | LC_ALL=C sort -z | xargs -0 cat | $sum | cut -c1-16)"
+        echo "key=gate-bin-${RUNNER_OS}-${RUNNER_ARCH}-${ACTION_REF:-local}-${src}" >> "$GITHUB_OUTPUT"
     - name: Restore gate
       id: cache
       uses: actions/cache@v4
       with:
         path: ~/.gate/bin
-        key: gate-bin-${{ runner.os }}-${{ runner.arch }}-${{ github.action_ref }}-${{ hashFiles(format('{0}/Cargo.lock', github.action_path), format('{0}/src/**', github.action_path)) }}
+        key: ${{ steps.key.outputs.key }}
     - name: Install or build gate
       if: steps.cache.outputs.cache-hit != 'true'
       shell: bash

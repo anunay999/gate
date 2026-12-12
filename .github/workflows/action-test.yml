@@ -1,0 +1,25 @@
+name: Action
+
+on:
+  push:
+    branches: [main]
+    paths: [action.yml, .github/workflows/action-test.yml]
+  pull_request:
+    paths: [action.yml, .github/workflows/action-test.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    name: Installs gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./
+      - name: The installed binary is this checkout's version
+        run: |
+          want="gate $(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          got="$(gate --version)"
+          echo "$got"
+          [ "$got" = "$want" ] || { echo "::error::expected '$want', got '$got'"; exit 1; }
